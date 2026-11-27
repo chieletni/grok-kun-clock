@@ -1,0 +1,1716 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>黒い森のカッコー時計</title>
+<style>
+html,body{margin:0;padding:0;overflow-x:hidden}
+body{min-height:100vh;display:flex;justify-content:center;align-items:center;background:#d9d2c7;color:#3a2a1e;font-family:system-ui,-apple-system,"Hiragino Sans",sans-serif}
+.stage{display:flex;flex-direction:column;align-items:center;gap:10px;padding:10px 0}
+.stage.row{flex-direction:row;gap:22px}
+canvas{display:block;border-radius:14px;box-shadow:0 10px 30px rgba(60,40,20,.25)}
+.side{display:flex;flex-direction:column;align-items:center;gap:8px}
+.controls{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;max-width:94vw}
+.row .controls{flex-direction:column;width:220px}
+button{padding:9px 14px;border:1px solid rgba(90,50,20,.35);border-radius:999px;background:linear-gradient(180deg,#fbf3e6,#ead8bd);color:#4a2c16;font-weight:700;font-size:13px;cursor:pointer;-webkit-tap-highlight-color:transparent;font-family:inherit;box-shadow:0 2px 4px rgba(60,30,10,.15)}
+button:active{background:#e2c9a3}
+button.main{background:linear-gradient(180deg,#9b4a26,#6f2e14);color:#fff4e2;border-color:#5a240f}
+button.on{background:linear-gradient(180deg,#f3d48e,#dcae55)}
+.status{font-size:12px;opacity:.85;text-align:center;max-width:94vw;min-height:1.4em}
+.row .status{width:220px}
+.prev{font-size:12px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:center}
+select{font-size:13px;padding:5px 8px;border-radius:10px;border:1px solid rgba(90,50,20,.35);background:#fbf3e6;color:#4a2c16;max-width:72vw}
+.row select{max-width:220px}
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <canvas id="clock"></canvas>
+  <div class="side">
+    <div class="controls">
+      <button id="cuckooBtn" class="main">🐦 カッコー（今すぐ鳴らす）</button>
+      <button id="tickBtn">⏱ チクタク音 ON/OFF</button>
+      <button id="musicBtn">♪ オルゴール 再生/停止</button>
+      <button id="nightBtn">🌙 夜の照明</button>
+    </div>
+    <label class="prev">時刻プレビュー <select id="hourSel"></select></label>
+    <div id="status" class="status">準備中...</div>
+  </div>
+</div>
+<script>
+// ===== 古いSafari向けの保険 =====
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function (x, y, w, h, r) {
+    if (typeof r !== "number") r = 0;
+    r = Math.min(r, w / 2, h / 2);
+    this.moveTo(x + r, y);
+    this.arcTo(x + w, y, x + w, y + h, r);
+    this.arcTo(x + w, y + h, x, y + h, r);
+    this.arcTo(x, y + h, x, y, r);
+    this.arcTo(x, y, x + w, y, r);
+    this.closePath();
+  };
+}
+var raf = window.requestAnimationFrame || window.webkitRequestAnimationFrame || function (f) { return setTimeout(function () { f(Date.now()); }, 16); };
+var perfNow = (window.performance && performance.now) ? function () { return performance.now(); } : function () { return Date.now(); };
+
+// ===== 基本 =====
+var W = 520, H = 930, CX = 260, OY = 30;
+var canvas = document.getElementById("clock");
+var ctx = canvas.getContext("2d");
+var statusEl = document.getElementById("status");
+var stageEl = document.getElementById("stage");
+var S = 1, dpr = 1, cssScale = 1;
+var g = ctx;                       // 現在の描画先
+var bgCanvas = document.createElement("canvas");
+var houseCanvas = document.createElement("canvas");
+var SPR = {};                      // スプライト
+var TEXC = {};                     // 木目テクスチャ（canvas）
+
+var hash = (location.hash || "").toLowerCase();
+var nightOn = hash.indexOf("night") >= 0;
+var nightLevel = nightOn ? 1 : 0;
+var tickOn = true;
+var fakeTime = null;
+var tm = hash.match(/time=(\d{1,2})[:\-](\d{2})/);
+if (tm) fakeTime = { h: parseInt(tm[1], 10), m: parseInt(tm[2], 10), t0: Date.now() };
+
+function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function smooth(a, b, x) { var t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
+function rgba(c, a) { return "rgba(" + Math.round(c[0]) + "," + Math.round(c[1]) + "," + Math.round(c[2]) + "," + a + ")"; }
+function rgb(c) { return "rgb(" + Math.round(c[0]) + "," + Math.round(c[1]) + "," + Math.round(c[2]) + ")"; }
+
+function nowTime() {
+  var d = new Date();
+  if (fakeTime) {
+    var el = Date.now() - fakeTime.t0;
+    var base = new Date(d.getFullYear(), d.getMonth(), d.getDate(), fakeTime.h, fakeTime.m, 0, 0).getTime();
+    d = new Date(base + el);
+  }
+  return d;
+}
+
+// ===== ノイズ（タイル状に繰り返せる） =====
+var RND = new Float32Array(256 * 256);
+(function () { var s = 1234567; for (var i = 0; i < RND.length; i++) { s = (s * 1103515245 + 12345) & 0x7fffffff; RND[i] = s / 0x7fffffff; } })();
+function vnoise(x, y, px, py) {
+  var xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi;
+  var x0 = ((xi % px) + px) % px, x1 = (x0 + 1) % px, y0 = ((yi % py) + py) % py, y1 = (y0 + 1) % py;
+  var a = RND[y0 * 256 + x0], b = RND[y0 * 256 + x1], c = RND[y1 * 256 + x0], d = RND[y1 * 256 + x1];
+  var u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+
+// 木目テクスチャを手続き的に生成
+function makeWood(N, o) {
+  var c = document.createElement("canvas"); c.width = c.height = N;
+  var cx = c.getContext("2d"), img = cx.createImageData(N, N), d = img.data;
+  var L = o.light, D = o.dark, rings = o.rings || 8, warp = o.warp || 2, fiber = o.fiber == null ? 0.3 : o.fiber, seed = o.seed || 0;
+  for (var y = 0; y < N; y++) {
+    for (var x = 0; x < N; x++) {
+      var u = x / N, v = y / N;
+      var a = o.horizontal ? u : v, b = o.horizontal ? v : u; // a=木目に沿う, b=横切る
+      var w = vnoise(a * 3 + seed, b * 3, 3, 3) * 0.5 + vnoise(a * 6, b * 6 + seed, 6, 6) * 0.3 + vnoise(a * 12 + seed, b * 12, 12, 12) * 0.2;
+      var r = b * rings + w * warp + vnoise(a * 2, b * 8 + seed, 2, 8) * 0.7;
+      var f = r - Math.floor(r);
+      var late = Math.pow(f, 3.2);
+      var fib = vnoise(a * 6 + seed, b * 180, 6, 180);
+      var fib2 = vnoise(a * 24, b * 90 + seed, 24, 90);
+      var t = clamp(late * 0.62 + (fib * 0.6 + fib2 * 0.4) * fiber + w * 0.28 - 0.12, 0, 1);
+      var i = (y * N + x) * 4;
+      d[i] = L[0] + (D[0] - L[0]) * t;
+      d[i + 1] = L[1] + (D[1] - L[1]) * t;
+      d[i + 2] = L[2] + (D[2] - L[2]) * t;
+      d[i + 3] = 255;
+    }
+  }
+  cx.putImageData(img, 0, 0);
+  return c;
+}
+function makePlaster(N) {
+  var c = document.createElement("canvas"); c.width = c.height = N;
+  var cx = c.getContext("2d"), img = cx.createImageData(N, N), d = img.data;
+  for (var y = 0; y < N; y++) for (var x = 0; x < N; x++) {
+    var n = vnoise(x / 8, y / 8, N / 8, N / 8) * 0.5 + vnoise(x / 4, y / 4, N / 4, N / 4) * 0.3 + vnoise(x / 2, y / 2, N / 2, N / 2) * 0.2;
+    var i = (y * N + x) * 4, v = (n - 0.5) * 18;
+    d[i] = 128 + v; d[i + 1] = 128 + v; d[i + 2] = 128 + v; d[i + 3] = 40;
+  }
+  cx.putImageData(img, 0, 0);
+  return c;
+}
+
+function buildTextures() {
+  var N = 384;
+  TEXC.oV = makeWood(N, { light: [214, 128, 66], dark: [146, 66, 30], rings: 9, warp: 2.4, seed: 1 });
+  TEXC.oH = makeWood(N, { light: [210, 124, 62], dark: [140, 62, 28], rings: 9, warp: 2.4, horizontal: true, seed: 2 });
+  TEXC.rH = makeWood(N, { light: [134, 56, 32], dark: [74, 26, 12], rings: 8, warp: 2.0, horizontal: true, seed: 3 });
+  TEXC.rV = makeWood(N, { light: [134, 56, 32], dark: [74, 26, 12], rings: 8, warp: 2.0, seed: 4 });
+  TEXC.cr = makeWood(N, { light: [242, 230, 204], dark: [216, 194, 156], rings: 6, warp: 1.6, fiber: 0.45, seed: 5 });
+  TEXC.mh = makeWood(N, { light: [112, 42, 22], dark: [50, 16, 8], rings: 10, warp: 2.2, horizontal: true, seed: 6 });
+  TEXC.dk = makeWood(N, { light: [96, 50, 28], dark: [40, 18, 8], rings: 8, warp: 2.0, horizontal: true, seed: 7 });
+  TEXC.plaster = makePlaster(128);
+}
+
+// ===== 描画ヘルパー =====
+var PAT = null, PATCTX = null;
+function pat(name) {
+  if (PATCTX !== g) { PAT = {}; PATCTX = g; }
+  if (!PAT[name]) PAT[name] = g.createPattern(TEXC[name], "repeat");
+  return PAT[name];
+}
+function shadow(blur, ox, oy, col) { g.shadowColor = col; g.shadowBlur = blur * S; g.shadowOffsetX = ox * S; g.shadowOffsetY = oy * S; }
+function noShadow() { g.shadowColor = "rgba(0,0,0,0)"; g.shadowBlur = 0; g.shadowOffsetX = 0; g.shadowOffsetY = 0; }
+// 木目で塗る
+function wood(pathFn, tex, ox, oy, sc, rot) {
+  g.save(); g.beginPath(); pathFn(); g.clip();
+  g.translate(ox || 0, oy || 0); if (rot) g.rotate(rot);
+  var s = sc || 0.55; g.scale(s, s);
+  g.fillStyle = pat(tex); g.fillRect(-3000, -3000, 6000, 6000);
+  g.restore();
+}
+// 影を落としつつ形を置く（下地）
+function castShape(pathFn, blur, ox, oy, a) {
+  g.save(); shadow(blur, ox, oy, "rgba(25,10,2," + a + ")"); g.beginPath(); pathFn(); g.fillStyle = "#3a1c0c"; g.fill(); g.restore();
+}
+// 光沢グラデーション
+function shadeLin(pathFn, x0, y0, x1, y1, stops) {
+  g.save(); g.beginPath(); pathFn(); g.clip();
+  var gr = g.createLinearGradient(x0, y0, x1, y1);
+  for (var i = 0; i < stops.length; i++) gr.addColorStop(stops[i][0], stops[i][1]);
+  g.fillStyle = gr; g.fillRect(Math.min(x0, x1) - 400, Math.min(y0, y1) - 400, Math.abs(x1 - x0) + 800, Math.abs(y1 - y0) + 800);
+  g.restore();
+}
+// 面取り（左上が明るく右下が暗い）
+function bevel(pathFn, d, la, da) {
+  g.save(); g.beginPath(); pathFn(); g.clip();
+  g.lineJoin = "round"; g.lineWidth = d;
+  g.translate(d * 0.5 * MIR, d * 0.5); g.beginPath(); pathFn(); g.strokeStyle = "rgba(255,236,205," + (la == null ? 0.45 : la) + ")"; g.stroke();
+  g.translate(-d * MIR, -d); g.beginPath(); pathFn(); g.strokeStyle = "rgba(25,8,0," + (da == null ? 0.55 : da) + ")"; g.stroke();
+  g.restore();
+}
+// くり抜き穴（奥が暗く、右下の縁が光る）
+function hole(pathFn, depth) {
+  var dd = depth || 1.6;
+  g.save(); g.beginPath(); pathFn(); g.fillStyle = "#1e0b04"; g.fill(); g.clip();
+  g.lineWidth = dd * 1.6;
+  g.translate(-dd * 0.6 * MIR, -dd * 0.6); g.beginPath(); pathFn(); g.strokeStyle = "rgba(255,210,160,0.35)"; g.stroke();
+  g.translate(dd * 1.6 * MIR, dd * 1.6); g.beginPath(); pathFn(); g.strokeStyle = "rgba(0,0,0,0.75)"; g.stroke();
+  g.restore();
+}
+function outline(pathFn, col, lw) { g.beginPath(); pathFn(); g.strokeStyle = col; g.lineWidth = lw; g.stroke(); }
+// 木の部品をまとめて：影→木目→陰影→面取り
+function part(pathFn, tex, o) {
+  o = o || {};
+  if (o.shadow !== false) castShape(pathFn, o.blur || 4, o.sx == null ? 1.5 : o.sx, o.sy == null ? 2.5 : o.sy, o.sa || 0.5);
+  wood(pathFn, tex, o.ox, o.oy, o.sc, o.rot);
+  if (o.shade !== false) {
+    var b = o.box || [0, 0, W, H];
+    shadeLin(pathFn, b[0], b[1], b[0] + b[2] * 0.35, b[1] + b[3], [[0, "rgba(255,230,190," + (o.hi == null ? 0.12 : o.hi) + ")"], [1, "rgba(20,5,0," + (o.lo == null ? 0.25 : o.lo) + ")"]]);
+  }
+  if (o.bevel !== 0) bevel(pathFn, o.bevel || 2.2, o.la, o.da);
+  if (o.line !== false) outline(pathFn, "rgba(30,10,2,0.55)", 0.7);
+}
+function polyPath(pts) { return function () { g.moveTo(pts[0], pts[1]); for (var i = 2; i < pts.length; i += 2) g.lineTo(pts[i], pts[i + 1]); g.closePath(); }; }
+function rectPath(x, y, w, h) { return function () { g.rect(x, y, w, h); }; }
+function rrPath(x, y, w, h, r) { return function () { g.roundRect(x, y, w, h, r); }; }
+function circPath(x, y, r) { return function () { g.moveTo(x + r, y); g.arc(x, y, r, 0, Math.PI * 2); }; }
+function diamondPath(x, y, w, h) { return polyPath([x, y - h, x + w, y, x, y + h, x - w, y]); }
+function heartPath(x, y, s) {
+  return function () {
+    g.moveTo(x, y + s * 0.9);
+    g.bezierCurveTo(x - s * 1.2, y + s * 0.1, x - s * 0.9, y - s * 0.9, x, y - s * 0.35);
+    g.bezierCurveTo(x + s * 0.9, y - s * 0.9, x + s * 1.2, y + s * 0.1, x, y + s * 0.9);
+    g.closePath();
+  };
+}
+var MIR = 1;
+function mirror(fn) { fn(1); g.save(); g.translate(CX, 0); g.scale(-1, 1); g.translate(-CX, 0); MIR = -1; fn(-1); MIR = 1; g.restore(); }
+
+// ===== 形の定数 =====
+var PEAK_Y = 20, RT = 30, RL = 330, BB = 20;
+var DOOR = { x: 235, y: 138, w: 50, h: 56 };
+var DIAL = { x: 260, y: 346, r: 76 };
+var PIVOT = { x: 260, y: 470 }, PEND_LEN = 296;
+var WHEEL = { x: 172, y: 434, r: 30 };
+var WEIGHT_X = [176, 344], FREE_X = 302;
+
+function houseSilhouette() {
+  g.moveTo(CX, PEAK_Y - 34);
+  g.lineTo(CX + 12, PEAK_Y - 4);
+  g.lineTo(CX + 233, PEAK_Y + 230); g.lineTo(CX + 212, PEAK_Y + 251);
+  g.lineTo(428, 266); g.lineTo(424, 466); g.lineTo(450, 466); g.lineTo(446, 486);
+  g.lineTo(408, 486); g.lineTo(390, 532); g.lineTo(260, 584); g.lineTo(130, 532); g.lineTo(112, 486);
+  g.lineTo(74, 486); g.lineTo(70, 466); g.lineTo(96, 466); g.lineTo(92, 266);
+  g.lineTo(CX - 212, PEAK_Y + 251); g.lineTo(CX - 233, PEAK_Y + 230);
+  g.lineTo(CX - 12, PEAK_Y - 4); g.closePath();
+}
+
+// ===== 背景（壁） =====
+function drawWall() {
+  var gr = g.createLinearGradient(0, 0, 0, H);
+  gr.addColorStop(0, "#ece7df"); gr.addColorStop(0.55, "#e3ddd3"); gr.addColorStop(1, "#cfc7bb");
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  // 漆喰の質感
+  g.save(); g.scale(0.5, 0.5); g.fillStyle = pat("plaster"); g.globalAlpha = 0.9; g.fillRect(0, 0, W * 2, H * 2); g.restore();
+  // スタジオ照明（左上から）
+  var rg = g.createRadialGradient(170, 220, 30, 220, 330, 700);
+  rg.addColorStop(0, "rgba(255,252,244,0.55)"); rg.addColorStop(0.5, "rgba(255,250,240,0.1)"); rg.addColorStop(1, "rgba(60,45,30,0.22)");
+  g.fillStyle = rg; g.fillRect(0, 0, W, H);
+  // 壁の釘
+  // 時計本体の影
+  g.save(); g.translate(0, OY);
+  g.save(); shadow(26, 4012, 16, "rgba(50,35,20,0.38)"); g.translate(-4000, 0); g.beginPath(); houseSilhouette(); g.fillStyle = "#000"; g.fill(); g.restore();
+  g.save(); shadow(7, 4005, 6, "rgba(40,25,10,0.3)"); g.translate(-4000, 0); g.beginPath(); houseSilhouette(); g.fillStyle = "#000"; g.fill(); g.restore();
+  g.restore();
+}
+
+// ===== 屋根 =====
+function slab(fn) { g.save(); g.translate(CX, PEAK_Y); g.rotate(Math.PI / 4); fn(); g.restore(); }
+function drawRoofSide() {
+  slab(function () {
+    var band = polyPath([0, 0, RL, 0, RL, RT, RT, RT]);
+    castShape(band, 7, 2, 5, 0.55);
+    wood(band, "rH");
+    g.save(); g.beginPath(); band(); g.clip();
+    // 鱗状のこけら葺き
+    var rows = 2, h = RT / rows;
+    for (var r = 0; r < rows; r++) {
+      var off = (r % 2) * 8;
+      for (var x = RL + 10 - off; x > -20; x -= 15) {
+        var y0 = r * h;
+        var sh = function () { g.moveTo(x, y0 + 0.5); g.lineTo(x + 11, y0 + 0.5); g.arc(x + 11, y0 + h / 2, h / 2 - 0.5, -Math.PI / 2, Math.PI / 2); g.lineTo(x, y0 + h - 0.5); g.closePath(); };
+        g.save(); shadow(2.5, 1.2, 2, "rgba(10,3,0,0.6)");
+        g.beginPath(); sh(); g.fillStyle = "#5e2414"; g.fill(); g.restore();
+        g.save(); g.beginPath(); sh(); g.clip();
+        g.translate(x * 0.7, r * 37); g.scale(0.5, 0.5); g.fillStyle = pat("rH"); g.fillRect(-60, -60, 200, 200);
+        g.restore();
+        var gr = g.createLinearGradient(x, 0, x + 18, 0);
+        gr.addColorStop(0, "rgba(10,2,0,0.55)"); gr.addColorStop(0.45, "rgba(255,190,150,0.05)"); gr.addColorStop(0.8, "rgba(255,210,170,0.18)"); gr.addColorStop(1, "rgba(30,8,0,0.3)");
+        g.beginPath(); sh(); g.fillStyle = gr; g.fill();
+        var gr2 = g.createLinearGradient(0, y0, 0, y0 + h);
+        gr2.addColorStop(0, "rgba(255,220,190,0.16)"); gr2.addColorStop(1, "rgba(0,0,0,0.25)");
+        g.beginPath(); sh(); g.fillStyle = gr2; g.fill();
+        outline(sh, "rgba(25,6,0,0.6)", 0.7);
+      }
+    }
+    g.restore();
+    // 外側の縁の光と内側の影
+    g.beginPath(); g.moveTo(0, 0.6); g.lineTo(RL, 0.6); g.strokeStyle = "rgba(255,210,170,0.55)"; g.lineWidth = 1.2; g.stroke();
+    g.beginPath(); g.moveTo(RL - 0.6, 0); g.lineTo(RL - 0.6, RT); g.strokeStyle = "rgba(20,5,0,0.7)"; g.lineWidth = 1.2; g.stroke();
+  });
+}
+function drawBargeboard() {
+  slab(function () {
+    var y1 = RT, y2 = RT + BB, xe = RL - 10;
+    var shape = function () {
+      g.moveTo(RT - 2, y1); g.lineTo(xe, y1); g.lineTo(xe, y2);
+      var x = xe;
+      while (x - 10 > y2 + 4) { g.arc(x - 5, y2, 5, 0, Math.PI, false); x -= 10; }
+      g.lineTo(y2 - 2, y2); g.closePath();
+    };
+    part(shape, "oH", { box: [0, y1, RL, BB], blur: 5, sx: 2, sy: 4, sa: 0.55, bevel: 2 });
+    // 彫りの溝
+    g.beginPath(); g.moveTo(RT + 6, y1 + 3.5); g.lineTo(xe - 3, y1 + 3.5); g.strokeStyle = "rgba(40,12,2,0.5)"; g.lineWidth = 0.8; g.stroke();
+    g.beginPath(); g.moveTo(RT + 6, y1 + 4.5); g.lineTo(xe - 3, y1 + 4.5); g.strokeStyle = "rgba(255,220,170,0.3)"; g.stroke();
+    // ひし形と丸の透かし彫り
+    var k = 0;
+    for (var x = RT + 30; x < xe - 10; x += 20) {
+      if (k % 2 === 0) hole(diamondPath(x, y1 + 11.5, 5.5, 5), 1.2);
+      else hole(circPath(x, y1 + 11.5, 2.4), 1);
+      k++;
+    }
+  });
+}
+function drawLeafOrnament() {
+  var leaf = function (s) {
+    return function () {
+      g.moveTo(0, 0);
+      g.bezierCurveTo(-11 * s, -6 * s, -12 * s, -20 * s, -3 * s, -30 * s);
+      g.lineTo(0, -34 * s);
+      g.lineTo(3 * s, -30 * s);
+      g.bezierCurveTo(12 * s, -20 * s, 11 * s, -6 * s, 0, 0);
+      g.closePath();
+    };
+  };
+  function one(x, y, rot, s) {
+    g.save(); g.translate(x, y); g.rotate(rot);
+    var p = leaf(s);
+    part(p, "oV", { box: [-12, -34, 24, 34], blur: 4, sx: 2, sy: 3, bevel: 1.8 });
+    // 葉脈
+    g.beginPath(); g.moveTo(0, -2 * s); g.lineTo(0, -30 * s);
+    for (var i = 1; i <= 3; i++) { g.moveTo(0, -i * 7 * s); g.lineTo(-6 * s, -i * 7 * s - 6 * s); g.moveTo(0, -i * 7 * s); g.lineTo(6 * s, -i * 7 * s - 6 * s); }
+    g.strokeStyle = "rgba(50,15,2,0.7)"; g.lineWidth = 1; g.stroke();
+    g.translate(0.6, 0.6); g.strokeStyle = "rgba(255,220,170,0.3)"; g.lineWidth = 0.6; g.stroke();
+    g.restore();
+  }
+  one(CX - 9, PEAK_Y + 14, -0.95, 0.7);
+  one(CX + 9, PEAK_Y + 14, 0.95, 0.7);
+  one(CX, PEAK_Y + 10, 0, 1.15);
+  // 頂部のブロック
+  part(rrPath(CX - 7, PEAK_Y + 4, 14, 14, 3), "rV", { box: [CX - 7, PEAK_Y + 4, 14, 14], bevel: 1.5 });
+}
+
+// ===== 壁面 =====
+function drawFacade() {
+  // 破風の板壁
+  var gable = polyPath([CX, PEAK_Y + 10, 70, 240, 70, 470, 450, 470, 450, 240]);
+  wood(gable, "oV", 0, 0, 0.6);
+  shadeLin(gable, 0, 40, 0, 470, [[0, "rgba(30,8,0,0.35)"], [0.25, "rgba(0,0,0,0.05)"], [1, "rgba(0,0,0,0.12)"]]);
+  g.save(); g.beginPath(); gable(); g.clip();
+  for (var x = 82; x < 450; x += 22) {
+    g.beginPath(); g.moveTo(x, 0); g.lineTo(x, 470); g.strokeStyle = "rgba(40,12,2,0.55)"; g.lineWidth = 1.1; g.stroke();
+    g.beginPath(); g.moveTo(x + 1.2, 0); g.lineTo(x + 1.2, 470); g.strokeStyle = "rgba(255,215,170,0.22)"; g.lineWidth = 0.8; g.stroke();
+  }
+  g.restore();
+  // 屋根の下の影（破風）
+  shadeLin(gable, 0, PEAK_Y, 0, 270, [[0, "rgba(20,5,0,0.25)"], [1, "rgba(20,5,0,0)"]]);
+  // 下部のクリーム色のレンガ
+  var bx0 = 100, bx1 = 420, by0 = 384, by1 = 468;
+  g.save(); g.beginPath(); g.rect(bx0, by0, bx1 - bx0, by1 - by0); g.clip();
+  g.fillStyle = "#b9a784"; g.fillRect(bx0, by0, bx1 - bx0, by1 - by0);
+  var row = 0;
+  for (var y = by0; y < by1; y += 10.5) {
+    var off = (row % 2) ? -12 : 0;
+    for (var x2 = bx0 + off; x2 < bx1; x2 += 24) {
+      var v = (RND[(row * 31 + Math.round(x2)) & 65535] - 0.5) * 16;
+      var br = rrPath(x2 + 1, y + 1, 22, 8.5, 1.5);
+      g.save(); g.beginPath(); br(); g.clip(); g.translate(x2 * 3, y * 2); g.scale(0.4, 0.4); g.fillStyle = pat("cr"); g.fillRect(-100, -100, 300, 200); g.restore();
+      g.beginPath(); br(); g.fillStyle = "rgba(" + (v > 0 ? "255,250,235," + (v / 60) : "120,90,50," + (-v / 50)) + ")"; g.fill();
+      bevel(br, 1.4, 0.5, 0.35);
+    }
+    row++;
+  }
+  shadeLin(rectPath(bx0, by0, bx1 - bx0, by1 - by0), 0, by0, 0, by1, [[0, "rgba(40,20,5,0.35)"], [0.2, "rgba(0,0,0,0)"], [1, "rgba(40,20,5,0.15)"]]);
+  g.restore();
+  // 角柱
+  mirror(function () {
+    part(rectPath(92, 262, 12, 206), "rV", { box: [92, 262, 12, 206], sx: 2, sy: 0, blur: 5, bevel: 2 });
+  });
+}
+
+// ===== 鳩の扉 =====
+function drawDoorFrame() {
+  var d = DOOR;
+  // 屋根形の飾り（ペディメント）
+  var ped = polyPath([d.x - 12, d.y - 4, CX, d.y - 22, d.x + d.w + 12, d.y - 4, d.x + d.w + 12, d.y + 1, d.x - 12, d.y + 1]);
+  part(ped, "rH", { box: [d.x - 12, d.y - 22, d.w + 24, 24], bevel: 1.6, sy: 3 });
+  // 枠
+  var fr = function () { g.rect(d.x - 7, d.y, d.w + 14, d.h + 7); g.rect(d.x + d.w, d.y + 1, -d.w, d.h); };
+  part(function () { g.rect(d.x - 7, d.y + 1, d.w + 14, d.h + 6); }, "oV", { box: [d.x - 7, d.y, d.w + 14, d.h + 7], bevel: 1.8, sy: 3 });
+  // 内部（暗い）
+  var inner = rectPath(d.x, d.y + 3, d.w, d.h - 2);
+  var ig = g.createLinearGradient(0, d.y, 0, d.y + d.h);
+  ig.addColorStop(0, "#0f0503"); ig.addColorStop(1, "#2a1208");
+  g.beginPath(); inner(); g.fillStyle = ig; g.fill();
+  bevel(inner, 3, 0.0, 0.0);
+  g.save(); g.beginPath(); inner(); g.clip(); g.lineWidth = 5; g.translate(-2, -2); g.beginPath(); inner(); g.strokeStyle = "rgba(0,0,0,0.8)"; g.stroke(); g.restore();
+  // 止まり木
+  part(rrPath(CX - 9, d.y + d.h + 4, 18, 5, 2.5), "rH", { box: [CX - 9, d.y + d.h + 4, 18, 5], bevel: 1.2, sy: 3, blur: 3 });
+  // 車輪
+  drawCartWheel(195, 216, 23);
+  drawCartWheel(325, 216, 23);
+}
+function drawCartWheel(x, y, r) {
+  // 影
+  g.save(); shadow(5, 2.5, 4, "rgba(20,6,0,0.6)"); g.beginPath(); g.arc(x, y, r, 0, Math.PI * 2); g.arc(x, y, r - 5, 0, Math.PI * 2, true); g.fillStyle = "#3a1a0a"; g.fill(); g.restore();
+  // スポーク
+  for (var i = 0; i < 10; i++) {
+    var a = i * Math.PI / 5 + 0.15;
+    g.save(); g.translate(x, y); g.rotate(a);
+    var sp = function () { g.moveTo(-1.6, 4); g.lineTo(-2.4, r - 4); g.lineTo(2.4, r - 4); g.lineTo(1.6, 4); g.closePath(); };
+    castShape(sp, 2, 1.5, 2.5, 0.5);
+    wood(sp, "oV");
+    var sg = g.createLinearGradient(-2.4, 0, 2.4, 0); sg.addColorStop(0, "rgba(255,225,180,0.35)"); sg.addColorStop(0.5, "rgba(0,0,0,0)"); sg.addColorStop(1, "rgba(20,5,0,0.45)");
+    g.beginPath(); sp(); g.fillStyle = sg; g.fill(); outline(sp, "rgba(30,10,2,0.5)", 0.6);
+    // ろくろ挽きの節
+    g.beginPath(); g.ellipse ? g.ellipse(0, r * 0.55, 3, 1.4, 0, 0, Math.PI * 2) : g.arc(0, r * 0.55, 2.5, 0, Math.PI * 2);
+    g.fillStyle = "rgba(120,50,20,0.9)"; g.fill();
+    g.restore();
+  }
+  // リム
+  var rim = function () { g.arc(x, y, r, 0, Math.PI * 2); g.moveTo(x + r - 5, y); g.arc(x, y, r - 5, 0, Math.PI * 2, true); };
+  wood(rim, "rH", x, y);
+  var rg = g.createLinearGradient(x - r, y - r, x + r, y + r);
+  rg.addColorStop(0, "rgba(255,215,170,0.35)"); rg.addColorStop(0.5, "rgba(0,0,0,0)"); rg.addColorStop(1, "rgba(10,2,0,0.45)");
+  g.beginPath(); rim(); g.fillStyle = rg; g.fill();
+  g.beginPath(); g.arc(x, y, r - 2.5, 0, Math.PI * 2); g.strokeStyle = "rgba(30,8,0,0.5)"; g.lineWidth = 0.8; g.stroke();
+  g.beginPath(); g.arc(x, y, r - 0.5, Math.PI * 0.9, Math.PI * 1.6); g.strokeStyle = "rgba(255,220,180,0.5)"; g.lineWidth = 1; g.stroke();
+  outline(rim, "rgba(25,6,0,0.6)", 0.7);
+  // ハブ
+  var hub = circPath(x, y, 6);
+  part(hub, "oV", { box: [x - 6, y - 6, 12, 12], bevel: 1.6, blur: 2 });
+  g.beginPath(); g.arc(x, y, 2, 0, Math.PI * 2); g.fillStyle = "#2a1006"; g.fill();
+}
+
+// ===== 梁と花 =====
+function paintedFlower(x, y, s) {
+  g.save(); g.translate(x, y);
+  for (var i = 0; i < 5; i++) {
+    g.save(); g.rotate(i * Math.PI * 2 / 5 - Math.PI / 2);
+    g.beginPath(); g.ellipse ? g.ellipse(0, -4.2 * s, 2.6 * s, 4 * s, 0, 0, Math.PI * 2) : g.arc(0, -4.2 * s, 3 * s, 0, Math.PI * 2);
+    var pg = g.createLinearGradient(0, -8 * s, 0, 0); pg.addColorStop(0, "#fffaf0"); pg.addColorStop(1, "#e9d9c4");
+    g.fillStyle = pg; g.fill(); g.strokeStyle = "rgba(120,60,40,0.5)"; g.lineWidth = 0.5; g.stroke();
+    g.restore();
+  }
+  g.beginPath(); g.arc(0, 0, 2.6 * s, 0, Math.PI * 2); g.fillStyle = "#c8281e"; g.fill();
+  g.beginPath(); g.arc(-0.7 * s, -0.7 * s, 1 * s, 0, Math.PI * 2); g.fillStyle = "rgba(255,200,180,0.7)"; g.fill();
+  // 葉
+  g.fillStyle = "#3d6b2c";
+  g.beginPath(); g.ellipse ? g.ellipse(-8 * s, 3 * s, 3.4 * s, 1.5 * s, 0.5, 0, Math.PI * 2) : 0; g.fill();
+  g.beginPath(); g.ellipse ? g.ellipse(8 * s, 3 * s, 3.4 * s, 1.5 * s, -0.5, 0, Math.PI * 2) : 0; g.fill();
+  g.restore();
+}
+function drawBeam() {
+  var bm = rectPath(88, 240, 344, 26);
+  part(bm, "rH", { box: [88, 240, 344, 26], blur: 6, sy: 5, sa: 0.6, bevel: 2.4, hi: 0.18 });
+  // 上下の彫り線
+  g.beginPath(); g.moveTo(92, 244.5); g.lineTo(428, 244.5); g.moveTo(92, 261.5); g.lineTo(428, 261.5);
+  g.strokeStyle = "rgba(20,5,0,0.55)"; g.lineWidth = 0.8; g.stroke();
+  g.beginPath(); g.moveTo(92, 245.5); g.lineTo(428, 245.5); g.moveTo(92, 262.5); g.lineTo(428, 262.5);
+  g.strokeStyle = "rgba(255,210,170,0.25)"; g.stroke();
+  var xs = [112, 200, 232, 288, 320, 408];
+  for (var i = 0; i < xs.length; i++) hole(diamondPath(xs[i], 253, 6, 6.5), 1.3);
+  paintedFlower(156, 253, 1.05);
+  paintedFlower(364, 253, 1.05);
+  // 中央のロゼット
+  g.save(); g.translate(CX, 253);
+  for (var k = 0; k < 8; k++) { g.rotate(Math.PI / 4); hole(function () { g.moveTo(0, -2); g.lineTo(1.6, -7); g.lineTo(0, -9); g.lineTo(-1.6, -7); g.closePath(); }, 0.8); }
+  g.beginPath(); g.arc(0, 0, 2.2, 0, Math.PI * 2); g.fillStyle = "#d9a85a"; g.fill();
+  g.restore();
+}
+
+// ===== 窓 =====
+function drawWindow() {
+  // 左側を描く（mirrorで右も）
+  var gx = 126, gy = 284, gw = 34, gh = 42;
+  // 枠
+  part(rectPath(gx - 6, gy - 6, gw + 12, gh + 10), "cr", { box: [gx - 6, gy - 6, gw + 12, gh + 10], bevel: 1.8, sy: 3, hi: 0.1, lo: 0.15 });
+  // ガラス
+  var gl = rectPath(gx, gy, gw, gh);
+  var gg = g.createLinearGradient(gx, gy, gx + gw, gy + gh);
+  gg.addColorStop(0, "#2d3640"); gg.addColorStop(0.5, "#141a20"); gg.addColorStop(1, "#0b0e12");
+  g.beginPath(); gl(); g.fillStyle = gg; g.fill();
+  // 反射
+  g.save(); g.beginPath(); gl(); g.clip();
+  g.beginPath(); g.moveTo(gx - 4, gy + 22); g.lineTo(gx + 14, gy - 2); g.lineTo(gx + 22, gy - 2); g.lineTo(gx + 2, gy + 28); g.closePath();
+  g.fillStyle = "rgba(255,255,255,0.12)"; g.fill();
+  g.lineWidth = 4; g.translate(-1.5, -1.5); g.beginPath(); gl(); g.strokeStyle = "rgba(0,0,0,0.6)"; g.stroke();
+  g.restore();
+  // 白い桟
+  var mu = function () { g.rect(gx + gw / 2 - 1.6, gy, 3.2, gh); g.rect(gx, gy + gh / 2 - 1.6, gw, 3.2); };
+  g.save(); shadow(2, 1, 1.5, "rgba(0,0,0,0.6)"); g.beginPath(); mu(); g.fillStyle = "#efe6d4"; g.fill(); g.restore();
+  bevel(mu, 1, 0.6, 0.3);
+  // 赤い鎧戸
+  shutter(gx - 20, gy - 7, 14, gh + 12);
+  shutter(gx + gw + 6, gy - 7, 14, gh + 12);
+  // 花箱
+  var box = rectPath(gx - 14, gy + gh + 2, gw + 28, 12);
+  part(box, "rH", { box: [gx - 14, gy + gh + 2, gw + 28, 12], bevel: 1.6, sy: 4, blur: 5, sa: 0.6 });
+  g.beginPath(); g.moveTo(gx - 12, gy + gh + 8); g.lineTo(gx + gw + 12, gy + gh + 8); g.strokeStyle = "rgba(20,5,0,0.4)"; g.lineWidth = 0.8; g.stroke();
+  // 花
+  var cols = ["#d8322a", "#f3f0ea", "#e8486e", "#f2c230", "#d8322a", "#b03aa8", "#f3f0ea", "#e8486e"];
+  for (var i = 0; i < 14; i++) {
+    var lx = gx - 12 + i * 4.4, ly = gy + gh + 1 + (i % 3) * 0.8;
+    g.beginPath(); g.ellipse ? g.ellipse(lx, ly, 3.2, 2, (i % 2 ? 0.6 : -0.6), 0, Math.PI * 2) : g.arc(lx, ly, 2.5, 0, 7);
+    g.fillStyle = i % 2 ? "#2f6a2a" : "#4a8a34"; g.fill();
+  }
+  for (var j = 0; j < 8; j++) {
+    var fx = gx - 9 + j * 7.4, fy = gy + gh - 2.5 + ((j * 7) % 3);
+    g.save(); shadow(1.5, 0.6, 1, "rgba(0,0,0,0.5)");
+    g.beginPath(); g.arc(fx, fy, 2.6, 0, Math.PI * 2); g.fillStyle = cols[j]; g.fill(); g.restore();
+    g.beginPath(); g.arc(fx - 0.7, fy - 0.8, 1, 0, Math.PI * 2); g.fillStyle = "rgba(255,255,255,0.45)"; g.fill();
+    g.beginPath(); g.arc(fx, fy, 0.8, 0, Math.PI * 2); g.fillStyle = "#f6d34a"; g.fill();
+  }
+}
+function shutter(x, y, w, h) {
+  var sp = rectPath(x, y, w, h);
+  castShape(sp, 4, 1.5, 3, 0.55);
+  wood(sp, "rV", x, 0, 0.5);
+  g.beginPath(); sp(); g.fillStyle = "rgba(190,40,30,0.62)"; g.fill();   // 赤いペンキ
+  shadeLin(sp, x, y, x + w, y + h, [[0, "rgba(255,200,170,0.18)"], [1, "rgba(30,0,0,0.3)"]]);
+  g.beginPath(); g.moveTo(x + w / 2, y + 2); g.lineTo(x + w / 2, y + h - 2); g.strokeStyle = "rgba(40,5,0,0.5)"; g.lineWidth = 0.8; g.stroke();
+  bevel(sp, 1.6, 0.4, 0.5);
+  outline(sp, "rgba(40,5,0,0.6)", 0.7);
+  hole(heartPath(x + w / 2, y + 11, 3.6), 1);
+  // 横木
+  g.beginPath(); g.rect(x + 1, y + h - 13, w - 2, 2.5); g.rect(x + 1, y + 20, w - 2, 2.5); g.fillStyle = "rgba(60,8,4,0.35)"; g.fill();
+}
+
+// ===== 文字盤 =====
+function drawDial() {
+  var x = DIAL.x, y = DIAL.y, R = DIAL.r;
+  // 外側の木彫りリング
+  var ring = function () { g.arc(x, y, R, 0, Math.PI * 2); };
+  castShape(ring, 10, 3, 6, 0.6);
+  wood(ring, "rH", x, y);
+  var rg = g.createRadialGradient(x - 20, y - 25, R * 0.6, x, y, R);
+  rg.addColorStop(0, "rgba(0,0,0,0.3)"); rg.addColorStop(0.85, "rgba(255,215,170,0.12)"); rg.addColorStop(1, "rgba(0,0,0,0.35)");
+  g.beginPath(); ring(); g.fillStyle = rg; g.fill();
+  var lg = g.createLinearGradient(x - R, y - R, x + R, y + R);
+  lg.addColorStop(0, "rgba(255,220,180,0.3)"); lg.addColorStop(0.5, "rgba(0,0,0,0)"); lg.addColorStop(1, "rgba(0,0,0,0.35)");
+  g.beginPath(); ring(); g.fillStyle = lg; g.fill();
+  // 玉縁（ビーズ）
+  for (var i = 0; i < 48; i++) {
+    var a = i / 48 * Math.PI * 2, bx = x + Math.cos(a) * (R - 3.6), by = y + Math.sin(a) * (R - 3.6);
+    var bg = g.createRadialGradient(bx - 0.8, by - 0.8, 0.2, bx, by, 2.6);
+    bg.addColorStop(0, "#c98a52"); bg.addColorStop(1, "#4a1c0c");
+    g.beginPath(); g.arc(bx, by, 2.4, 0, Math.PI * 2); g.fillStyle = bg; g.fill();
+  }
+  g.beginPath(); g.arc(x, y, R - 7.5, 0, Math.PI * 2); g.strokeStyle = "rgba(20,5,0,0.7)"; g.lineWidth = 1.2; g.stroke();
+  // クリーム色のチャプターリング
+  var cr = function () { g.arc(x, y, R - 8, 0, Math.PI * 2); g.moveTo(x + R - 26, y); g.arc(x, y, R - 26, 0, Math.PI * 2, true); };
+  g.save(); shadow(3, 1, 2, "rgba(0,0,0,0.6)"); g.beginPath(); cr(); g.fillStyle = "#e9dcc0"; g.fill(); g.restore();
+  wood(cr, "cr", x, y, 0.5);
+  var cg = g.createLinearGradient(x - R, y - R, x + R, y + R);
+  cg.addColorStop(0, "rgba(255,255,245,0.35)"); cg.addColorStop(1, "rgba(120,80,30,0.25)");
+  g.beginPath(); cr(); g.fillStyle = cg; g.fill();
+  g.beginPath(); g.arc(x, y, R - 10, 0, Math.PI * 2); g.arc(x, y, R - 24, 0, Math.PI * 2, true);
+  g.strokeStyle = "rgba(80,40,10,0.55)"; g.lineWidth = 0.7; g.stroke();
+  // 分の目盛り
+  for (var m = 0; m < 60; m++) {
+    var ma = m / 60 * Math.PI * 2;
+    var r1 = R - 10.5, r2 = m % 5 === 0 ? R - 14.5 : R - 12.5;
+    g.beginPath(); g.moveTo(x + Math.cos(ma) * r1, y + Math.sin(ma) * r1); g.lineTo(x + Math.cos(ma) * r2, y + Math.sin(ma) * r2);
+    g.strokeStyle = "rgba(50,25,10,0.8)"; g.lineWidth = m % 5 === 0 ? 1.4 : 0.7; g.stroke();
+  }
+  // ローマ数字
+  var NUM = ["XII", "I", "II", "III", "IIII", "V", "VI", "VII", "VIII", "IX", "X", "XI"];
+  g.fillStyle = "#2a160a"; g.textAlign = "center"; g.textBaseline = "middle";
+  for (var n = 0; n < 12; n++) {
+    var na = n / 12 * Math.PI * 2;
+    g.save(); g.translate(x + Math.sin(na) * (R - 19.5), y - Math.cos(na) * (R - 19.5)); g.rotate(na);
+    var txt = NUM[n];
+    g.font = "bold " + (txt.length > 3 ? 9 : 10.5) + "px 'Times New Roman', Georgia, serif";
+    g.save(); g.scale(txt.length > 3 ? 0.85 : 1, 1.15);
+    g.fillStyle = "rgba(255,255,240,0.6)"; g.fillText(txt, 0.4, 0.5);
+    g.fillStyle = "#2a160a"; g.fillText(txt, 0, 0);
+    g.restore(); g.restore();
+  }
+  // 中央：マホガニーの放射模様
+  var cR = R - 26;
+  var ce = circPath(x, y, cR);
+  wood(ce, "mh", x, y, 0.5);
+  g.save(); g.beginPath(); ce(); g.clip();
+  for (var s = 0; s < 36; s++) {
+    var a0 = s / 36 * Math.PI * 2, a1 = (s + 0.5) / 36 * Math.PI * 2;
+    g.beginPath(); g.moveTo(x, y); g.arc(x, y, cR, a0, a1); g.closePath();
+    g.fillStyle = "rgba(255,170,110,0.07)"; g.fill();
+    g.beginPath(); g.moveTo(x, y); g.lineTo(x + Math.cos(a0) * cR, y + Math.sin(a0) * cR);
+    g.strokeStyle = "rgba(20,4,0,0.35)"; g.lineWidth = 0.6; g.stroke();
+  }
+  var sg = g.createRadialGradient(x - 14, y - 18, 2, x, y, cR);
+  sg.addColorStop(0, "rgba(255,190,140,0.28)"); sg.addColorStop(0.6, "rgba(0,0,0,0.05)"); sg.addColorStop(1, "rgba(0,0,0,0.5)");
+  g.fillStyle = sg; g.fillRect(x - cR, y - cR, cR * 2, cR * 2);
+  // ニスのつや
+  g.beginPath(); g.ellipse ? g.ellipse(x - 14, y - 20, 22, 9, -0.6, 0, Math.PI * 2) : g.arc(x - 14, y - 20, 14, 0, 7);
+  var hg = g.createRadialGradient(x - 14, y - 20, 1, x - 14, y - 20, 22);
+  hg.addColorStop(0, "rgba(255,240,220,0.22)"); hg.addColorStop(1, "rgba(255,240,220,0)");
+  g.fillStyle = hg; g.fill();
+  g.lineWidth = 4; g.beginPath(); g.arc(x - 1.5, y - 1.5, cR, 0, Math.PI * 2); g.strokeStyle = "rgba(0,0,0,0.5)"; g.stroke();
+  g.restore();
+  g.beginPath(); g.arc(x, y, cR, 0, Math.PI * 2); g.strokeStyle = "rgba(200,150,80,0.6)"; g.lineWidth = 0.8; g.stroke();
+}
+
+// ===== 足元の情景 =====
+function firTree(x, base, h, w) {
+  // 幹
+  part(rectPath(x - 3.5, base - 14, 7, 14), "rV", { box: [x - 3.5, base - 14, 7, 14], bevel: 1, blur: 3 });
+  var tiers = 5;
+  for (var t = tiers - 1; t >= 0; t--) {
+    var top = base - 12 - h + t * (h / tiers) * 0.82;
+    var bot = top + h / tiers * 1.55;
+    var hw = w / 2 * (0.42 + 0.58 * (t + 1) / tiers);
+    if (t === 0) top -= 6;
+    var tier = function () {
+      g.moveTo(x, top);
+      g.quadraticCurveTo(x - hw * 0.45, top + (bot - top) * 0.55, x - hw, bot);
+      var n = 6;
+      for (var i = 1; i <= n; i++) {
+        var px = x - hw + (2 * hw) * i / n;
+        g.quadraticCurveTo(px - hw / n, bot - 5, px, bot + (i % 2 ? -1 : 1));
+      }
+      g.quadraticCurveTo(x + hw * 0.45, top + (bot - top) * 0.55, x, top);
+      g.closePath();
+    };
+    g.save(); shadow(4, 1.5, 3, "rgba(5,15,5,0.6)"); g.beginPath(); tier(); g.fillStyle = "#1d3f1c"; g.fill(); g.restore();
+    var tg = g.createLinearGradient(x - hw, top, x + hw, bot);
+    tg.addColorStop(0, "#5b9440"); tg.addColorStop(0.45, "#2f6a2c"); tg.addColorStop(1, "#173a18");
+    g.beginPath(); tier(); g.fillStyle = tg; g.fill();
+    // 彫刻刀の跡（針葉）
+    g.save(); g.beginPath(); tier(); g.clip();
+    for (var k = 0; k < 14; k++) {
+      var kx = x - hw + (k + 0.5) * (2 * hw / 14);
+      g.beginPath(); g.moveTo(x + (kx - x) * 0.2, top + 3); g.lineTo(kx, bot - 1);
+      g.strokeStyle = k % 2 ? "rgba(10,30,10,0.45)" : "rgba(170,220,130,0.22)"; g.lineWidth = 0.8; g.stroke();
+    }
+    g.restore();
+    bevel(tier, 1.2, 0.25, 0.4);
+  }
+}
+function drawFence() {
+  var x0 = 205, x1 = 252, top = 444, base = 469;
+  var rails = function () { g.rect(x0, top + 6, x1 - x0, 3); g.rect(x0, top + 15, x1 - x0, 3); };
+  part(rails, "cr", { box: [x0, top, x1 - x0, 20], bevel: 0.8, sy: 2, blur: 2, hi: 0.05, lo: 0.2 });
+  for (var x = x0 + 1; x < x1 - 3; x += 8) {
+    var pk = polyPath([x, base, x, top + 3, x + 2.5, top, x + 5, top + 3, x + 5, base]);
+    part(pk, "cr", { box: [x, top, 5, base - top], bevel: 1, sy: 2, blur: 2.5, hi: 0.08, lo: 0.25 });
+  }
+}
+function drawFlume() {
+  // 水車に水を運ぶ樋
+  g.save(); g.translate(126, 395); g.rotate(0.12);
+  part(rectPath(0, 0, 44, 6), "rH", { box: [0, 0, 44, 6], bevel: 1, blur: 3, sy: 3 });
+  g.beginPath(); g.rect(1, -1.5, 42, 2); g.fillStyle = "rgba(120,190,230,0.85)"; g.fill();
+  g.restore();
+  part(rectPath(130, 400, 4, 68), "rV", { box: [130, 400, 4, 68], bevel: 0.8, blur: 3 });
+}
+function drawBarrel() {
+  var x = 286, y = 434, w = 26, h = 34;
+  var br = function () {
+    g.moveTo(x - w / 2 + 2, y); g.quadraticCurveTo(x - w / 2 - 2, y + h / 2, x - w / 2 + 2, y + h);
+    g.lineTo(x + w / 2 - 2, y + h); g.quadraticCurveTo(x + w / 2 + 2, y + h / 2, x + w / 2 - 2, y); g.closePath();
+  };
+  castShape(br, 4, 2, 2, 0.6);
+  wood(br, "oV", x, 0, 0.45);
+  var bg = g.createLinearGradient(x - w / 2, 0, x + w / 2, 0);
+  bg.addColorStop(0, "rgba(20,5,0,0.5)"); bg.addColorStop(0.35, "rgba(255,220,170,0.2)"); bg.addColorStop(1, "rgba(20,5,0,0.6)");
+  g.beginPath(); br(); g.fillStyle = bg; g.fill();
+  g.save(); g.beginPath(); br(); g.clip();
+  for (var i = -2; i <= 2; i++) { g.beginPath(); g.moveTo(x + i * 5.2, y); g.quadraticCurveTo(x + i * 6.2, y + h / 2, x + i * 5.2, y + h); g.strokeStyle = "rgba(40,12,2,0.5)"; g.lineWidth = 0.7; g.stroke(); }
+  var hoops = [y + 5, y + h - 6];
+  for (var j = 0; j < 2; j++) { g.fillStyle = "#2b2420"; g.fillRect(x - w, hoops[j], w * 2, 2.6); g.fillStyle = "rgba(255,255,255,0.18)"; g.fillRect(x - w, hoops[j], w * 2, 0.8); }
+  g.restore();
+  outline(br, "rgba(30,8,0,0.6)", 0.7);
+  g.beginPath(); g.ellipse ? g.ellipse(x, y, w / 2 - 2, 2.5, 0, 0, Math.PI * 2) : 0; g.fillStyle = "#6a3418"; g.fill(); g.strokeStyle = "rgba(30,8,0,0.6)"; g.lineWidth = 0.6; g.stroke();
+  // ビアマグ
+  var mx = x - 2, my = y - 16;
+  g.save(); shadow(2, 1, 1.5, "rgba(0,0,0,0.5)");
+  g.beginPath(); g.roundRect(mx - 6, my, 12, 15, 1.5); g.fillStyle = "#c98d2c"; g.fill(); g.restore();
+  var mg = g.createLinearGradient(mx - 6, 0, mx + 6, 0); mg.addColorStop(0, "#e7b44c"); mg.addColorStop(0.4, "#f6d27a"); mg.addColorStop(1, "#9a6418");
+  g.beginPath(); g.roundRect(mx - 6, my, 12, 15, 1.5); g.fillStyle = mg; g.fill();
+  g.beginPath(); g.arc(mx + 7.5, my + 7, 3.6, -1.4, 1.4); g.strokeStyle = "#e8ddc6"; g.lineWidth = 1.8; g.stroke();
+  g.beginPath(); g.moveTo(mx - 7, my + 1); g.arc(mx - 3.5, my, 3.2, Math.PI, 0); g.arc(mx + 1.5, my - 1, 3.4, Math.PI, 0); g.arc(mx + 5, my + 0.5, 2.6, Math.PI, 0); g.lineTo(mx + 7, my + 2.5); g.closePath();
+  g.fillStyle = "#fbf7ee"; g.fill();
+}
+function drawFigure() {
+  var x = 330, base = 469;
+  g.save(); shadow(3, 1.5, 2, "rgba(0,0,0,0.5)");
+  // 靴
+  g.fillStyle = "#2a1a10"; g.beginPath(); g.roundRect(x - 7, base - 4, 6, 4, 1.5); g.roundRect(x + 1, base - 4, 6, 4, 1.5); g.fill();
+  g.restore();
+  // 脚（白い靴下）
+  g.fillStyle = "#efe8da"; g.fillRect(x - 6, base - 15, 4, 11); g.fillRect(x + 2, base - 15, 4, 11);
+  g.fillStyle = "#e6c39c"; g.fillRect(x - 6, base - 18, 4, 3); g.fillRect(x + 2, base - 18, 4, 3);
+  // 革の半ズボン
+  var lh = function () { g.moveTo(x - 8, base - 31); g.lineTo(x + 8, base - 31); g.lineTo(x + 7.5, base - 18); g.lineTo(x + 0.8, base - 18); g.lineTo(x, base - 22); g.lineTo(x - 0.8, base - 18); g.lineTo(x - 7.5, base - 18); g.closePath(); };
+  part(lh, "dk", { box: [x - 8, base - 31, 16, 13], bevel: 1, blur: 2 });
+  // シャツ
+  var sh = function () { g.moveTo(x - 7.5, base - 31); g.lineTo(x - 8.5, base - 44); g.quadraticCurveTo(x, base - 47, x + 8.5, base - 44); g.lineTo(x + 7.5, base - 31); g.closePath(); };
+  g.beginPath(); sh(); var sg = g.createLinearGradient(x - 8, 0, x + 8, 0); sg.addColorStop(0, "#fffdf6"); sg.addColorStop(1, "#cfc6b4"); g.fillStyle = sg; g.fill();
+  outline(sh, "rgba(60,40,20,0.5)", 0.5);
+  // サスペンダー
+  g.strokeStyle = "#3d2414"; g.lineWidth = 1.6; g.beginPath(); g.moveTo(x - 4.5, base - 31); g.lineTo(x - 4, base - 45); g.moveTo(x + 4.5, base - 31); g.lineTo(x + 4, base - 45); g.moveTo(x - 4.2, base - 39); g.lineTo(x + 4.2, base - 39); g.stroke();
+  // 腕（右手でマグを掲げる）
+  g.strokeStyle = "#f3eee2"; g.lineWidth = 3.4; g.lineCap = "round";
+  g.beginPath(); g.moveTo(x - 8, base - 43); g.lineTo(x - 11, base - 33); g.stroke();
+  g.beginPath(); g.moveTo(x + 8, base - 43); g.lineTo(x + 13, base - 50); g.stroke();
+  g.fillStyle = "#e9c29a"; g.beginPath(); g.arc(x - 11.5, base - 31.5, 2, 0, 7); g.fill(); g.beginPath(); g.arc(x + 13.5, base - 51.5, 2, 0, 7); g.fill();
+  g.fillStyle = "#e1aa45"; g.beginPath(); g.roundRect(x + 11, base - 61, 6, 8, 1); g.fill(); g.fillStyle = "#fffaf0"; g.fillRect(x + 10.5, base - 62.5, 7, 2);
+  g.lineCap = "butt";
+  // 頭
+  var hg = g.createRadialGradient(x - 1.5, base - 52, 0.5, x, base - 50, 6.5);
+  hg.addColorStop(0, "#f6d6b4"); hg.addColorStop(1, "#c99068");
+  g.beginPath(); g.arc(x, base - 50.5, 5.6, 0, Math.PI * 2); g.fillStyle = hg; g.fill();
+  g.fillStyle = "#2a1408"; g.beginPath(); g.arc(x - 2, base - 51, 0.7, 0, 7); g.arc(x + 2, base - 51, 0.7, 0, 7); g.fill();
+  g.fillStyle = "rgba(220,90,80,0.5)"; g.beginPath(); g.arc(x - 3, base - 49, 1.2, 0, 7); g.arc(x + 3, base - 49, 1.2, 0, 7); g.fill();
+  // 緑の帽子
+  g.fillStyle = "#2f5a2a"; g.beginPath(); g.ellipse ? g.ellipse(x, base - 55, 8, 2, 0, 0, Math.PI * 2) : 0; g.fill();
+  g.beginPath(); g.moveTo(x - 5, base - 55); g.quadraticCurveTo(x - 4, base - 62, x, base - 62); g.quadraticCurveTo(x + 4, base - 62, x + 5, base - 55); g.closePath(); g.fill();
+  g.strokeStyle = "#a6342a"; g.lineWidth = 1; g.beginPath(); g.moveTo(x - 5, base - 56.5); g.lineTo(x + 5, base - 56.5); g.stroke();
+  g.strokeStyle = "#e9e2d0"; g.lineWidth = 0.9; g.beginPath(); g.moveTo(x + 3, base - 57); g.quadraticCurveTo(x + 7, base - 63, x + 9, base - 66); g.stroke();
+}
+function drawPlatform() {
+  var top = polyPath([68, 465, 452, 465, 447, 471, 73, 471]);
+  wood(top, "dk", 0, 0, 0.5);
+  g.beginPath(); top(); g.fillStyle = "rgba(255,220,180,0.18)"; g.fill();
+  var fr = rectPath(73, 471, 374, 15);
+  part(fr, "dk", { box: [73, 471, 374, 15], blur: 7, sy: 6, sa: 0.65, bevel: 1.8, hi: 0.15 });
+  g.beginPath(); g.moveTo(76, 478); g.lineTo(444, 478); g.strokeStyle = "rgba(10,2,0,0.45)"; g.lineWidth = 0.8; g.stroke();
+}
+function apronPath() {
+  g.moveTo(112, 486); g.lineTo(408, 486);
+  g.bezierCurveTo(410, 504, 402, 522, 386, 530);
+  g.bezierCurveTo(366, 522, 352, 548, 330, 544);
+  g.bezierCurveTo(312, 541, 300, 556, 290, 556);
+  g.bezierCurveTo(276, 556, 268, 566, 260, 584);
+  g.bezierCurveTo(252, 566, 244, 556, 230, 556);
+  g.bezierCurveTo(220, 556, 208, 541, 190, 544);
+  g.bezierCurveTo(168, 548, 154, 522, 134, 530);
+  g.bezierCurveTo(118, 522, 110, 504, 112, 486);
+  g.closePath();
+}
+function creamCarve(pathFn, lw) {
+  g.save(); g.lineCap = "round"; g.lineJoin = "round";
+  g.translate(1.2, 2); g.beginPath(); pathFn(); g.strokeStyle = "rgba(20,5,0,0.6)"; g.lineWidth = lw + 1; g.stroke();
+  g.translate(-1.2, -2); g.beginPath(); pathFn(); g.strokeStyle = "#e6d3ae"; g.lineWidth = lw; g.stroke();
+  g.translate(-0.5 * MIR, -0.6); g.beginPath(); pathFn(); g.strokeStyle = "rgba(255,252,238,0.85)"; g.lineWidth = lw * 0.35; g.stroke();
+  g.translate(1.1 * MIR, 1.3); g.beginPath(); pathFn(); g.strokeStyle = "rgba(120,80,40,0.55)"; g.lineWidth = lw * 0.25; g.stroke();
+  g.restore();
+}
+function drawApron() {
+  part(apronPath, "rH", { box: [112, 486, 296, 98], blur: 8, sy: 7, sa: 0.6, bevel: 2.6, hi: 0.15 });
+  // クリームの渦巻き彫刻
+  mirror(function () {
+    creamCarve(function () {
+      g.moveTo(246, 500); g.bezierCurveTo(222, 494, 196, 500, 182, 512);
+      g.bezierCurveTo(170, 522, 154, 520, 152, 510); g.bezierCurveTo(151, 503, 160, 499, 165, 505);
+    }, 3.6);
+    creamCarve(function () {
+      g.moveTo(242, 530); g.bezierCurveTo(226, 538, 208, 528, 200, 520);
+      g.bezierCurveTo(194, 514, 200, 507, 206, 512);
+    }, 3);
+    creamCarve(function () { g.moveTo(140, 498); g.bezierCurveTo(132, 505, 134, 515, 140, 518); }, 2.6);
+  });
+  // ユリの紋章
+  var x = CX, y = 526;
+  var fl = function () {
+    g.moveTo(x, y - 24);
+    g.bezierCurveTo(x + 7, y - 15, x + 6, y - 6, x + 2.5, y + 2);
+    g.lineTo(x - 2.5, y + 2);
+    g.bezierCurveTo(x - 6, y - 6, x - 7, y - 15, x, y - 24);
+    g.closePath();
+    g.moveTo(x + 3, y - 1); g.bezierCurveTo(x + 9, y - 14, x + 22, y - 14, x + 19, y - 4); g.bezierCurveTo(x + 17, y + 2, x + 11, y - 2, x + 13, y - 6);
+    g.bezierCurveTo(x + 10, y - 6, x + 6, y, x + 4, y + 2); g.closePath();
+    g.moveTo(x - 3, y - 1); g.bezierCurveTo(x - 9, y - 14, x - 22, y - 14, x - 19, y - 4); g.bezierCurveTo(x - 17, y + 2, x - 11, y - 2, x - 13, y - 6);
+    g.bezierCurveTo(x - 10, y - 6, x - 6, y, x - 4, y + 2); g.closePath();
+    g.rect(x - 10, y + 2, 20, 4);
+    g.moveTo(x - 3, y + 6); g.lineTo(x + 3, y + 6); g.lineTo(x + 1.5, y + 15); g.lineTo(x, y + 18); g.lineTo(x - 1.5, y + 15); g.closePath();
+  };
+  g.save(); shadow(3, 1.5, 2.5, "rgba(15,4,0,0.7)"); g.beginPath(); fl(); g.fillStyle = "#e3cfa6"; g.fill(); g.restore();
+  wood(fl, "cr", 0, 0, 0.4);
+  shadeLin(fl, x - 10, y - 24, x + 10, y + 18, [[0, "rgba(255,255,240,0.3)"], [1, "rgba(110,70,30,0.35)"]]);
+  bevel(fl, 1.4, 0.7, 0.45);
+  outline(fl, "rgba(60,30,10,0.5)", 0.5);
+}
+
+// ===== 本体（静止部分）をまとめて描く =====
+function drawHouse() {
+  drawFacade();
+  drawWindow();
+  g.save(); g.translate(CX, 0); g.scale(-1, 1); g.translate(-CX, 0); MIR = -1; drawWindow(); MIR = 1; g.restore();
+  drawDoorFrame();
+  mirror(function () { drawBargeboard(); });
+  mirror(function () { drawRoofSide(); });
+  drawLeafOrnament();
+  drawBeam();
+  drawDial();
+  drawPlatform();
+  firTree(118, 468, 104, 64);
+  firTree(402, 468, 104, 64);
+  drawFlume();
+  drawFence();
+  drawBarrel();
+  drawFigure();
+  drawApron();
+}
+
+// ===== 24時間それぞれの色と曲 =====
+// c: ガラスの色, irid: 虹色の帯（ゆっくり色が流れる）
+var PAL = [
+  { n: "透き通る自然の虹色（葉の緑・空の青・夕焼け・花・大地）", c: [225, 235, 228], irid: [[92, 178, 70], [110, 185, 245], [250, 150, 60], [240, 120, 175], [214, 158, 62], [160, 120, 230]], is: 0.3, cyc: 3 },
+  { n: "深い夜空のラピスラズリ", c: [52, 86, 196] },
+  { n: "アメジスト", c: [156, 88, 214] },
+  { n: "星明かりの藍色", c: [78, 70, 178] },
+  { n: "夜明け前のタンザナイト", c: [98, 100, 222] },
+  { n: "朝焼けのローズクォーツ", c: [245, 150, 175] },
+  { n: "朝日のシトリン", c: [248, 192, 72] },
+  { n: "若葉のペリドット", c: [150, 212, 82] },
+  { n: "朝空のアクアマリン", c: [112, 214, 226] },
+  { n: "エメラルド", c: [40, 176, 116] },
+  { n: "澄んだ空のスカイブルー", c: [104, 182, 252] },
+  { n: "トルコ石（ターコイズ）", c: [56, 202, 196] },
+  { n: "透明な青の虹色", c: [130, 190, 255], irid: [[70, 140, 255], [80, 225, 255], [150, 110, 255], [60, 200, 220], [120, 170, 255], [190, 140, 255]], is: 0.22, cyc: 2.4 },
+  { n: "サファイア", c: [44, 96, 226] },
+  { n: "翡翠（ジェード）のミントグリーン", c: [96, 196, 146] },
+  { n: "午後の琥珀（アンバー）", c: [232, 152, 50] },
+  { n: "夕暮れ前のインペリアルトパーズ", c: [244, 172, 96] },
+  { n: "夕焼けのサンストーン", c: [246, 122, 72] },
+  { n: "夕日のルビー", c: [226, 52, 86] },
+  { n: "黄昏のガーネット", c: [172, 42, 64] },
+  { n: "夜のすみれ色", c: [146, 96, 226] },
+  { n: "月光のムーンストーン", c: [205, 215, 240], irid: [[180, 205, 255], [225, 205, 255], [200, 245, 235], [235, 225, 255]] },
+  { n: "深い海のロンドンブルートパーズ", c: [60, 122, 192] },
+  { n: "星くずのアイオライト", c: [104, 104, 196] }
+];
+// 音名:長さ（拍）  b=1拍の秒数  tr=移調（半音）
+var SONGS = [
+  { t: "きらきら星", b: 0.36, n: "C5 C5 G5 G5 A5 A5 G5:2 F5 F5 E5 E5 D5 D5 C5:2 G5 G5 F5 F5 E5 E5 D5:2 G5 G5 F5 F5 E5 E5 D5:2 C5 C5 G5 G5 A5 A5 G5:2 F5 F5 E5 E5 D5 D5 C5:2" },
+  { t: "ブラームスの子守歌", b: 0.32, n: "E5:.5 E5:.5 G5:2 E5:.5 E5:.5 G5:2 E5:.5 G5:.5 C6 B5:1.5 A5:.5 A5 G5 D5:.5 E5:.5 F5 D5 D5:.5 E5:.5 F5:2 D5:.5 F5:.5 B5:.5 A5:.5 G5 B5 C6:2 C5:.5 C5:.5 C6:2 A5:.5 F5:.5 G5:2 E5:.5 C5:.5 F5 G5 A5 G5:2 C5:.5 C5:.5 C6:2 A5:.5 F5:.5 G5:2 E5:.5 C5:.5 F5 E5 D5 C5:3" },
+  { t: "きよしこの夜（Silent Night）", b: 0.2, tr: 12, n: "G4:1.5 A4:.5 G4 E4:3 G4:1.5 A4:.5 G4 E4:3 D5:2 D5 B4:3 C5:2 C5 G4:3 A4:2 A4 C5:1.5 B4:.5 A4 G4:1.5 A4:.5 G4 E4:3 A4:2 A4 C5:1.5 B4:.5 A4 G4:1.5 A4:.5 G4 E4:3 D5:2 D5 F5:1.5 D5:.5 B4 C5:3 E5:3 C5 G4 E4 G4:1.5 F4:.5 D4 C4:6" },
+  { t: "家路（ドヴォルザーク「新世界より」）", b: 0.46, tr: 12, n: "E4:1.5 G4:.5 G4:2 E4:1.5 D4:.5 C4:2 D4 E4 G4 E4 D4:4 E4:1.5 G4:.5 G4:2 E4:1.5 D4:.5 C4:2 D4 E4 D4 C4 C4:4" },
+  { t: "グリーンスリーブス", b: 0.2, tr: 12, n: "A4 C5:2 D5 E5:1.5 F5:.5 E5 D5:2 B4 G4:1.5 A4:.5 B4 C5:2 A4 A4:1.5 G#4:.5 A4 B4:2 G#4 E4:2 A4 C5:2 D5 E5:1.5 F5:.5 E5 D5:2 B4 G4:1.5 A4:.5 B4 C5:1.5 B4:.5 A4 G#4:1.5 F#4:.5 G#4 A4:3 A4:3 G5:3 G5:1.5 F#5:.5 E5 D5:2 B4 G4:1.5 A4:.5 B4 C5:2 A4 A4:1.5 G#4:.5 A4 B4:2 G#4 E4:3 G5:3 G5:1.5 F#5:.5 E5 D5:2 B4 G4:1.5 A4:.5 B4 C5:1.5 B4:.5 A4 G#4:1.5 F#4:.5 G#4 A4:6" },
+  { t: "パッヘルベルのカノン", b: 0.42, n: "F#5:2 E5:2 D5:2 C#5:2 B4:2 A4:2 B4:2 C#5:2 D5:2 C#5:2 B4:2 A4:2 G4:2 F#4:2 G4:2 E4:2 D5 F#5 A5 G5 F#5 D5 F#5 E5 D5 B4 D5 A5 G5 B5 A5 G5 F#5:4" },
+  { t: "歓喜の歌（ベートーヴェン 第九）", b: 0.38, n: "E5 E5 F5 G5 G5 F5 E5 D5 C5 C5 D5 E5 E5:1.5 D5:.5 D5:2 E5 E5 F5 G5 G5 F5 E5 D5 C5 C5 D5 E5 D5:1.5 C5:.5 C5:2 D5 D5 E5 C5 D5 E5:.5 F5:.5 E5 C5 D5 E5:.5 F5:.5 E5 D5 C5 D5 G4:2 E5 E5 F5 G5 G5 F5 E5 D5 C5 C5 D5 E5 D5:1.5 C5:.5 C5:2" },
+  { t: "ちょうちょう", b: 0.36, n: "G5 E5 E5:2 F5 D5 D5:2 C5 D5 E5 F5 G5 G5 G5:2 G5 E5 E5 E5 F5 D5 D5 D5 C5 E5 G5 G5 C5:4 D5 D5 D5 D5 D5 E5 F5:2 E5 E5 E5 E5 E5 F5 G5:2 G5 E5 E5:2 F5 D5 D5:2 C5 E5 G5 G5 C5:4" },
+  { t: "メリーさんのひつじ", b: 0.34, n: "E5 D5 C5 D5 E5 E5 E5:2 D5 D5 D5:2 E5 G5 G5:2 E5 D5 C5 D5 E5 E5 E5 E5 D5 D5 E5 D5 C5:4" },
+  { t: "メヌエット ト長調（ペツォールト）", b: 0.36, n: "D5 G4:.5 A4:.5 B4:.5 C5:.5 D5 G4 G4 E5 C5:.5 D5:.5 E5:.5 F#5:.5 G5 G4 G4 C5 D5:.5 C5:.5 B4:.5 A4:.5 B4 C5:.5 B4:.5 A4:.5 G4:.5 F#4 G4:.5 A4:.5 B4:.5 G4:.5 A4:3 D5 G4:.5 A4:.5 B4:.5 C5:.5 D5 G4 G4 E5 C5:.5 D5:.5 E5:.5 F#5:.5 G5 G4 G4 C5 D5:.5 C5:.5 B4:.5 A4:.5 B4 C5:.5 B4:.5 A4:.5 G4:.5 A4 B4:.5 A4:.5 G4:.5 F#4:.5 G4:3" },
+  { t: "マクドナルドじいさんの牧場（Old MacDonald）", b: 0.32, tr: 12, n: "G4 G4 G4 D4 E4 E4 D4:2 B4 B4 A4 A4 G4:3 D4 G4 G4 G4 D4 E4 E4 D4:2 B4 B4 A4 A4 G4:3 D4:.5 D4:.5 G4 G4 G4 D4:.5 D4:.5 G4 G4 G4:2 G4:.5 G4:.5 G4 G4:.5 G4:.5 G4 G4:.5 G4:.5 G4:.5 G4:.5 G4 G4 G4 G4 G4 D4 E4 E4 D4:2 B4 B4 A4 A4 G4:3" },
+  { t: "ロンドン橋", b: 0.34, n: "G5:1.5 A5:.5 G5 F5 E5 F5 G5:2 D5 E5 F5:2 E5 F5 G5:2 G5:1.5 A5:.5 G5 F5 E5 F5 G5:2 D5:2 G5:2 E5 C5:3" },
+  { t: "美しく青きドナウ（J.シュトラウス2世）", b: 0.3, n: "D4 D4 F#4 A4 A4:2 A5 A5:2 F#5 F#5:2 D4 D4 F#4 A4 A4:2 A5 A5:2 G5 G5:2 C#4 C#4 E4 B4 B4:2 B5 B5:2 G5 G5:2 C#4 C#4 E4 B4 B4:2 B5 B5:2 F#5 F#5:3" },
+  { t: "おおスザンナ（フォスター）", b: 0.52, n: "C5:.5 D5:.5 E5:.5 G5:.5 G5:.75 A5:.25 G5:.5 E5:.5 C5:.75 D5:.25 E5:.5 E5:.5 D5:.5 C5:.5 D5:1.5 C5:.5 D5:.5 E5:.5 G5:.5 G5:.75 A5:.25 G5:.5 E5:.5 C5:.75 D5:.25 E5:.5 E5:.5 D5:.5 D5:.5 C5:2 F5 F5 A5 A5 G5:.5 G5:.5 E5:.5 C5:.5 D5:1.5 C5:.5 D5:.5 E5:.5 G5:.5 G5:.75 A5:.25 G5:.5 E5:.5 C5:.75 D5:.25 E5:.5 E5:.5 D5:.5 D5:.5 C5:2" },
+  { t: "フレール・ジャック", b: 0.36, n: "C5 D5 E5 C5 C5 D5 E5 C5 E5 F5 G5:2 E5 F5 G5:2 G5:.5 A5:.5 G5:.5 F5:.5 E5 C5 G5:.5 A5:.5 G5:.5 F5:.5 E5 C5 C5 G4 C5:2 C5 G4 C5:2" },
+  { t: "ヤンキー・ドゥードゥル", b: 0.3, n: "C5 C5 D5 E5 C5 E5 D5 G4 C5 C5 D5 E5 C5:2 B4:2 C5 C5 D5 E5 F5 E5 D5 C5 B4 G4 A4 B4 C5:2 C5:2" },
+  { t: "ジングルベル（ピアポント）", b: 0.3, n: "E5 E5 E5:2 E5 E5 E5:2 E5 G5 C5:1.5 D5:.5 E5:4 F5 F5 F5:1.5 F5:.5 F5 E5 E5 E5:.5 E5:.5 E5 D5 D5 E5 D5:2 G5:2 E5 E5 E5:2 E5 E5 E5:2 E5 G5 C5:1.5 D5:.5 E5:4 F5 F5 F5 F5 F5 E5 E5 E5:.5 E5:.5 G5 G5 F5 D5 C5:4" },
+  { t: "いとしのクレメンタイン", b: 0.4, n: "C5:.75 C5:.25 C5 G4 E5:.75 E5:.25 E5 C5 C5:.75 E5:.25 G5:1.5 G5:.5 F5:.5 E5:.5 D5:2 D5:.5 E5:.5 F5 F5 E5:.75 D5:.25 E5 C5 C5:.75 E5:.25 D5:1.5 G4:.5 B4:.5 D5:.5 C5:2" },
+  { t: "さくらさくら", b: 0.42, tr: 12, n: "A4 A4 B4:2 A4 A4 B4:2 A4 B4 C5 B4 A4 B4:.5 A4:.5 F4:2 E4 C4 E4 F4 E4 E4:.5 C4:.5 B3:2 A4 B4 C5 B4 A4 B4:.5 A4:.5 F4:2 E4 C4 E4 F4 E4 E4:.5 C4:.5 B3:2 A4 A4 B4:2 A4 A4 B4:2 E4 F4 B4:.5 A4:.5 F4 E4:4" },
+  { t: "アメイジング・グレイス", b: 0.42, tr: 12, n: "D4 G4:2 B4:.5 G4:.5 B4:2 A4 G4:2 E4 D4:2 D4 G4:2 B4:.5 G4:.5 B4:2 A4 D5:5 B4 D5:1.5 B4:.5 D5:.5 B4:.5 G4:2 D4 E4:1.5 G4:.5 G4:.5 E4:.5 D4:2 D4 G4:2 B4:.5 G4:.5 B4:2 A4 G4:3" },
+  { t: "オーラ・リー", b: 0.45, n: "G4 C5 B4 C5 D5 A4 D5:2 C5 B4 A4 B4 C5:4 G4 C5 B4 C5 D5 A4 D5:2 C5 B4 A4 B4 C5:4 E5 E5 E5:2 E5 E5 E5:2 E5 D5 C5 D5 E5:4 E5 E5 F5 E5 D5 A4 D5:2 C5 B4 A4 B4 C5:4" },
+  { t: "ロウ・ロウ・ロウ・ユア・ボート", b: 0.2, n: "C5:3 C5:3 C5:2 D5 E5:3 E5:2 D5 E5:2 F5 G5:6 C6 C6 C6 G5 G5 G5 E5 E5 E5 C5 C5 C5 G5:2 F5 E5:2 D5 C5:6" },
+  { t: "エリーゼのために（ベートーヴェン）", b: 0.17, n: "E5 D#5 E5 D#5 E5 B4 D5 C5 A4:2 R C4 E4 A4 B4:2 R E4 G#4 B4 C5:2 R E4 E5 D#5 E5 D#5 E5 B4 D5 C5 A4:2 R C4 E4 A4 B4:2 R E4 C5 B4 A4:4" },
+  { t: "蛍の光（Auld Lang Syne）", b: 0.42, n: "G4 C5:1.5 C5:.5 C5 E5 D5:1.5 C5:.5 D5 E5 C5:1.5 C5:.5 E5 G5 A5:3 A5 G5:1.5 E5:.5 E5 C5 D5:1.5 C5:.5 D5 E5 C5:1.5 A4:.5 A4 G4 C5:3 A5 G5:1.5 E5:.5 E5 C5 D5:1.5 C5:.5 D5 A5 G5:1.5 E5:.5 E5 G5 A5:3 C6 G5:1.5 E5:.5 E5 C5 D5:1.5 C5:.5 D5 E5 C5:1.5 A4:.5 A4 G4 C5:3" }
+];
+var NOTE_SEMI = { C: 0, D: 2, E: 4, F: 5, G: 7, A: 9, B: 11 };
+function parseSong(s) {
+  var out = [], toks = s.n.split(/\s+/), tr = s.tr || 0;
+  for (var i = 0; i < toks.length; i++) {
+    if (!toks[i]) continue;
+    var p = toks[i].split(":"), d = p.length > 1 ? parseFloat(p[1]) : 1;
+    if (p[0] === "R") { out.push([0, d]); continue; }
+    var m = p[0].match(/^([A-G])(#|b)?(\d)$/);
+    if (!m) continue;
+    var midi = (parseInt(m[3], 10) + 1) * 12 + NOTE_SEMI[m[1]] + (m[2] === "#" ? 1 : m[2] === "b" ? -1 : 0) + tr;
+    out.push([440 * Math.pow(2, (midi - 69) / 12), d]);
+  }
+  return out;
+}
+for (var si = 0; si < SONGS.length; si++) SONGS[si].notes = parseSong(SONGS[si]);
+
+var previewHour = null;
+var hm = hash.match(/hour=(\d{1,2})/);
+if (hm) previewHour = parseInt(hm[1], 10) % 24;
+function curHour() { return previewHour !== null ? previewHour : nowTime().getHours(); }
+function hourLabel(h) { return h === 0 ? "0時（24時）" : h + "時"; }
+// 虹色の帯の色を時間で流す
+function iridColor(list, p) {
+  var n = list.length, x = ((p % 1) + 1) % 1 * n, i = Math.floor(x), f = x - i;
+  var a = list[i % n], b = list[(i + 1) % n];
+  return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f];
+}
+
+// ===== 動く部品のスプライト =====
+function makeSprite(w, h, fn) {
+  var c = document.createElement("canvas");
+  c.width = Math.ceil(w * S); c.height = Math.ceil(h * S);
+  var prev = g; g = c.getContext("2d"); g.setTransform(S, 0, 0, S, 0, 0);
+  fn(); g = prev;
+  return { c: c, w: w, h: h };
+}
+function buildSprites() {
+  // 振り子（支点 = (40,0)）
+  SPR.pend = makeSprite(80, 345, function () {
+    var cx = 40, by = PEND_LEN;
+    part(rectPath(cx - 2.4, 0, 4.8, by - 30), "rV", { shadow: false, box: [cx - 2.4, 0, 4.8, by], bevel: 1.2 });
+    var leaf = function () {
+      var N = 64;
+      for (var i = 0; i <= N; i++) {
+        var p = i / N, ph = p * Math.PI;
+        var f = 1 + 0.17 * Math.cos(ph * 9);
+        var tip = 1 + 0.35 * Math.pow(Math.max(0, (p - 0.75) / 0.25), 2);
+        var x = Math.sin(ph) * 24 * f, y = -Math.cos(ph) * 34 * f * (p > 0.5 ? tip : 1);
+        if (i === 0) g.moveTo(cx + x, by + y); else g.lineTo(cx + x, by + y);
+      }
+      for (var j = N; j >= 0; j--) {
+        var p2 = j / N, ph2 = p2 * Math.PI;
+        var f2 = 1 + 0.17 * Math.cos(ph2 * 9);
+        var tip2 = 1 + 0.35 * Math.pow(Math.max(0, (p2 - 0.75) / 0.25), 2);
+        g.lineTo(cx - Math.sin(ph2) * 24 * f2, by - Math.cos(ph2) * 34 * f2 * (p2 > 0.5 ? tip2 : 1));
+      }
+      g.closePath();
+    };
+    part(leaf, "rH", { shadow: false, box: [cx - 26, by - 40, 52, 86], bevel: 2.6, hi: 0.2, lo: 0.3 });
+    // 彫りの葉脈（十字）
+    function groove(fn2) {
+      g.save(); g.lineCap = "round";
+      g.beginPath(); fn2(); g.strokeStyle = "rgba(25,6,0,0.75)"; g.lineWidth = 1.6; g.stroke();
+      g.translate(0.8, 0.8); g.beginPath(); fn2(); g.strokeStyle = "rgba(255,210,160,0.35)"; g.lineWidth = 0.7; g.stroke();
+      g.restore();
+    }
+    groove(function () { g.moveTo(cx, by - 28); g.lineTo(cx, by + 38); g.moveTo(cx - 18, by - 4); g.lineTo(cx + 18, by - 4); });
+    groove(function () {
+      for (var k = 0; k < 3; k++) { var yy = by - 18 + k * 16; g.moveTo(cx, yy); g.quadraticCurveTo(cx - 8, yy + 2, cx - 14 + k * 2, yy + 9); g.moveTo(cx, yy); g.quadraticCurveTo(cx + 8, yy + 2, cx + 14 - k * 2, yy + 9); }
+    });
+    // 中心の飾り鋲
+    var bg = g.createRadialGradient(cx - 1.2, by - 5.2, 0.5, cx, by - 4, 5);
+    bg.addColorStop(0, "#fff0b8"); bg.addColorStop(0.5, "#d2a03c"); bg.addColorStop(1, "#6e4a10");
+    g.beginPath(); g.arc(cx, by - 4, 4.5, 0, Math.PI * 2); g.fillStyle = bg; g.fill();
+    // 上のつまみ
+    part(rrPath(cx - 6, by - 42, 12, 9, 3), "oV", { shadow: false, box: [cx - 6, by - 42, 12, 9], bevel: 1.4 });
+  });
+  // 松ぼっくりのおもり
+  SPR.weight = makeSprite(40, 156, function () {
+    var cx = 20, top = 18, len = 134;
+    function rad(t) { return t < 0.12 ? 11 + (t / 0.12) * 5.5 : 16.5 * (1 - Math.pow((t - 0.12) / 0.88, 2.1) * 0.86); }
+    // 下地
+    g.beginPath();
+    for (var i = 0; i <= 40; i++) { var t = i / 40; g.lineTo(cx + rad(t), top + t * len); }
+    for (var j = 40; j >= 0; j--) { var t2 = j / 40; g.lineTo(cx - rad(t2), top + t2 * len); }
+    g.closePath(); g.fillStyle = "#1c0e06"; g.fill();
+    // 鱗
+    var rows = 17;
+    for (var r = rows - 1; r >= 0; r--) {
+      var tt = (r + 0.5) / rows, y = top + tt * len - 2, R = rad(tt);
+      var sc = [];
+      for (var k = 0; k < 9; k++) {
+        var ph = (k + (r % 2) * 0.5) / 9 * Math.PI * 2;
+        var z = Math.cos(ph);
+        if (z < -0.15) continue;
+        sc.push({ ph: ph, z: z });
+      }
+      sc.sort(function (a, b) { return a.z - b.z; });
+      for (var m = 0; m < sc.length; m++) {
+        var s = sc[m], sx = cx + Math.sin(s.ph) * R, sw = Math.max(1.4, 2 * Math.PI * R / 9 * 0.62 * (0.3 + 0.7 * s.z)), shh = len / rows * 1.55;
+        var lit = clamp(0.25 + 0.75 * (s.z * 0.75 - Math.sin(s.ph) * 0.45), 0.1, 1);
+        g.beginPath();
+        g.moveTo(sx - sw, y); g.quadraticCurveTo(sx - sw, y + shh * 0.8, sx, y + shh); g.quadraticCurveTo(sx + sw, y + shh * 0.8, sx + sw, y); g.closePath();
+        var gg = g.createLinearGradient(0, y, 0, y + shh);
+        gg.addColorStop(0, rgb([40 * lit, 20 * lit, 8 * lit]));
+        gg.addColorStop(0.75, rgb([110 * lit + 15, 66 * lit + 8, 26 * lit + 4]));
+        gg.addColorStop(1, rgb([190 * lit + 20, 140 * lit + 14, 60 * lit + 8]));
+        g.fillStyle = gg; g.fill();
+        g.strokeStyle = "rgba(12,5,0,0.8)"; g.lineWidth = 0.5; g.stroke();
+      }
+    }
+    // 立体感
+    var og = g.createLinearGradient(cx - 17, 0, cx + 17, 0);
+    og.addColorStop(0, "rgba(255,230,180,0.12)"); og.addColorStop(0.3, "rgba(255,230,180,0.08)"); og.addColorStop(1, "rgba(0,0,0,0.45)");
+    g.globalCompositeOperation = "source-atop"; g.fillStyle = og; g.fillRect(0, top, 40, len); g.globalCompositeOperation = "source-over";
+    // 真鍮のキャップとフック
+    var cg = g.createLinearGradient(cx - 9, 0, cx + 9, 0);
+    cg.addColorStop(0, "#7a5212"); cg.addColorStop(0.35, "#f2d589"); cg.addColorStop(0.6, "#c99a3a"); cg.addColorStop(1, "#5a3a0a");
+    g.beginPath(); g.moveTo(cx - 5, 9); g.lineTo(cx + 5, 9); g.lineTo(cx + 11, top + 3); g.lineTo(cx - 11, top + 3); g.closePath(); g.fillStyle = cg; g.fill();
+    g.strokeStyle = "rgba(40,25,5,0.7)"; g.lineWidth = 0.6; g.stroke();
+    g.beginPath(); g.arc(cx, 5, 3.6, 0, Math.PI * 2); g.strokeStyle = "#3a2a14"; g.lineWidth = 1.8; g.stroke();
+    g.beginPath(); g.arc(cx, 5, 3.6, Math.PI, Math.PI * 1.7); g.strokeStyle = "rgba(255,230,170,0.6)"; g.lineWidth = 0.7; g.stroke();
+  });
+  // 水車
+  SPR.wheel = makeSprite(72, 72, function () {
+    var c = 36, R = WHEEL.r;
+    for (var i = 0; i < 12; i++) {
+      g.save(); g.translate(c, c); g.rotate(i * Math.PI / 6);
+      part(rectPath(-1.3, 3, 2.6, R - 4), "rV", { shadow: false, bevel: 0.6, box: [-1.3, 0, 2.6, R] });
+      g.restore();
+    }
+    for (var p = 0; p < 12; p++) {
+      g.save(); g.translate(c, c); g.rotate((p + 0.5) * Math.PI / 6);
+      var pd = rectPath(-1.6, R - 9, 3.2, 12);
+      part(pd, "oV", { shadow: false, bevel: 0.8, box: [-1.6, R - 9, 3.2, 12] });
+      g.restore();
+    }
+    var rim = function (r1, r2) { return function () { g.arc(c, c, r1, 0, Math.PI * 2); g.moveTo(c + r2, c); g.arc(c, c, r2, 0, Math.PI * 2, true); }; };
+    part(rim(R - 6, R - 9), "rH", { shadow: false, bevel: 0.8, box: [0, 0, 72, 72] });
+    part(rim(R + 1, R - 2), "rH", { shadow: false, bevel: 1, box: [0, 0, 72, 72] });
+    part(circPath(c, c, 6), "oV", { shadow: false, bevel: 1.2, box: [c - 6, c - 6, 12, 12] });
+    g.beginPath(); g.arc(c, c, 2, 0, Math.PI * 2); g.fillStyle = "#1e0c04"; g.fill();
+  });
+}
+
+// ===== 鎖 =====
+function drawChain(x, y1, y2, sway) {
+  var step = 6.2, n = Math.floor((y2 - y1) / step);
+  // 壁への影
+  g.beginPath(); g.moveTo(x + 7, y1 + 9); g.lineTo(x + 7 + sway, y2 + 9); g.strokeStyle = "rgba(60,40,20,0.13)"; g.lineWidth = 3.4; g.stroke();
+  for (var i = 0; i < n; i++) {
+    var y = y1 + i * step + step / 2, xx = x + sway * (i / n);
+    if (i % 2 === 0) {
+      g.beginPath(); g.ellipse ? g.ellipse(xx, y, 2.3, 4.1, 0, 0, Math.PI * 2) : g.arc(xx, y, 3, 0, 7);
+      g.strokeStyle = "#141210"; g.lineWidth = 1.5; g.stroke();
+      g.beginPath(); g.ellipse ? g.ellipse(xx - 0.5, y - 0.4, 2.1, 3.8, 0, Math.PI * 0.9, Math.PI * 1.5) : 0;
+      g.strokeStyle = "rgba(255,255,255,0.35)"; g.lineWidth = 0.6; g.stroke();
+    } else {
+      g.fillStyle = "#1a1714"; g.fillRect(xx - 0.95, y - 4.4, 1.9, 8.8);
+      g.fillStyle = "rgba(255,255,255,0.28)"; g.fillRect(xx - 0.95, y - 4.4, 0.6, 8.8);
+    }
+  }
+  return y1 + n * step;
+}
+function drawSpriteShadowed(sp, x, y, blur, ox, oy, a) {
+  g.save(); shadow(blur, ox, oy, "rgba(50,32,15," + a + ")");
+  g.drawImage(sp.c, x, y, sp.w, sp.h); g.restore();
+}
+
+// ===== 状態 =====
+var startT = perfNow(), lastFrame = startT;
+var PEND_PERIOD = 1.3, PEND_AMP = 0.115;
+var lastBeat = null, beatHi = true;
+var wheelAngle = 0, wheelSpeed = 0.5;
+var cuc = null;               // カッコー動作中の情報
+var strikeDrop = 0;           // 打方おもりの追加降下
+var lastStrikeKey = null;
+var tuneUntil = 0;
+var statusTimer = 0;
+
+function triggerCuckoo(n, manual) {
+  if (cuc) return;
+  cuc = { t0: perfNow(), n: n };
+  cuc.end = 1.1 + n * 1.05;
+  cuc.total = cuc.end + 0.9;
+  if (audioCtx) scheduleCuckooAudio(n);
+}
+function cuckooState(now) {
+  var r = { door: 0, out: 0, bob: 0, beak: 0, call: -1 };
+  if (!cuc) return r;
+  var t = (now - cuc.t0) / 1000;
+  if (t > cuc.total) { cuc = null; return r; }
+  r.door = smooth(0, 0.5, t) * (1 - smooth(cuc.end + 0.35, cuc.end + 0.85, t));
+  r.out = smooth(0.35, 0.9, t) * (1 - smooth(cuc.end, cuc.end + 0.45, t));
+  if (t >= 1.1 && t < cuc.end) {
+    var k = Math.floor((t - 1.1) / 1.05), lt = (t - 1.1) - k * 1.05;
+    r.call = k;
+    r.bob = lt < 0.75 ? Math.sin(lt / 0.75 * Math.PI) : 0;
+    r.beak = (lt > 0.0 && lt < 0.22) || (lt > 0.3 && lt < 0.66) ? 1 : 0;
+    if (cuc.lastK !== k) { cuc.lastK = k; strikeDrop += 0.8; }
+  }
+  return r;
+}
+
+// ===== 鳩の扉と鳥 =====
+function drawShutters(open) {
+  var d = DOOR, a = open * 2.55, c = Math.cos(a), hw = d.w / 2;
+  function leaf(hx, dir) {
+    var w = hw * c * dir;           // 正: 内側へ / 負: 外側へ開く
+    var x0 = Math.min(hx, hx + w), ww = Math.abs(w);
+    if (ww < 0.4) return;
+    var back = c < 0;
+    var lp = rectPath(x0, d.y + 3, ww, d.h - 3);
+    if (open > 0.02) { g.save(); shadow(4, 2, 3, "rgba(10,3,0,0.55)"); g.beginPath(); lp(); g.fillStyle = "#4a1e0c"; g.fill(); g.restore(); }
+    wood(lp, "oV", x0, 0, 0.45);
+    var sh = back ? 0.35 : 0.08 + open * 0.35;
+    g.beginPath(); lp(); g.fillStyle = "rgba(25,8,0," + sh + ")"; g.fill();
+    // ルーバー（よろい板）
+    if (!back) {
+      for (var y = d.y + 7; y < d.y + d.h - 3; y += 4.4) {
+        g.fillStyle = "rgba(20,5,0,0.55)"; g.fillRect(x0 + 1.5, y + 2.2, ww - 3, 1.3);
+        g.fillStyle = "rgba(255,220,170,0.28)"; g.fillRect(x0 + 1.5, y, ww - 3, 0.9);
+      }
+    }
+    bevel(lp, 1.4, 0.35, 0.5);
+    outline(lp, "rgba(25,6,0,0.7)", 0.6);
+  }
+  leaf(d.x, 1);
+  leaf(d.x + d.w, -1);
+  if (open < 0.05) { g.beginPath(); g.moveTo(CX, d.y + 3); g.lineTo(CX, d.y + d.h); g.strokeStyle = "rgba(20,5,0,0.6)"; g.lineWidth = 0.8; g.stroke(); }
+}
+// ===== ガラス玉に入ったGrok bot =====
+function sparkle4(x, y, r, a) {
+  if (a <= 0.01 || r <= 0.2) return;
+  g.save(); g.globalAlpha *= a; g.translate(x, y);
+  var sg = g.createRadialGradient(0, 0, 0, 0, 0, r * 1.6);
+  sg.addColorStop(0, "rgba(255,255,255,0.9)"); sg.addColorStop(1, "rgba(255,255,255,0)");
+  g.fillStyle = sg; g.beginPath(); g.arc(0, 0, r * 1.6, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.moveTo(0, -r * 2.4); g.lineTo(r * 0.3, -r * 0.3); g.lineTo(r * 2.4, 0); g.lineTo(r * 0.3, r * 0.3);
+  g.lineTo(0, r * 2.4); g.lineTo(-r * 0.3, r * 0.3); g.lineTo(-r * 2.4, 0); g.lineTo(-r * 0.3, -r * 0.3); g.closePath();
+  g.fillStyle = "#ffffff"; g.fill();
+  g.restore();
+}
+function mixc(a, b, f) { return [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]; }
+function drawGrokBot(glow, bounce, wave, fc) {
+  // 原点 = 玉の中心
+  g.save(); g.translate(0, 2.5 - bounce * 3.2);
+  g.beginPath(); g.ellipse ? g.ellipse(0, 11.5 + bounce * 3.2, 8, 1.8, 0, 0, Math.PI * 2) : 0;
+  g.fillStyle = "rgba(0,0,0,0.25)"; g.fill();
+  var lite = mixc(fc, [255, 255, 255], 0.55 + 0.25 * glow);
+  // 体
+  var body = rrPath(-6.5, 1, 13, 10, 4);
+  var bg = g.createLinearGradient(-6, 1, 6, 11); bg.addColorStop(0, "#4a4f58"); bg.addColorStop(0.5, "#1c1f25"); bg.addColorStop(1, "#08090b");
+  g.beginPath(); body(); g.fillStyle = bg; g.fill();
+  g.beginPath(); g.arc(0, 6, 1.6, 0, Math.PI * 2); g.fillStyle = rgba(lite, 0.5 + glow * 0.5); g.fill();
+  // 腕（右手を振る）
+  g.lineCap = "round"; g.lineWidth = 2.6; g.strokeStyle = "#202329";
+  g.beginPath(); g.moveTo(-6, 4); g.lineTo(-9, 8.5); g.stroke();
+  g.save(); g.translate(6, 3.5); g.rotate(-1.2 - wave * 0.75);
+  g.beginPath(); g.moveTo(0, 0); g.lineTo(0, 6); g.stroke();
+  g.beginPath(); g.arc(0, 6.6, 1.7, 0, Math.PI * 2); g.fillStyle = "#2a2e35"; g.fill();
+  g.restore();
+  g.beginPath(); g.arc(-9.3, 9, 1.7, 0, Math.PI * 2); g.fillStyle = "#2a2e35"; g.fill();
+  // 頭
+  var head = rrPath(-9, -12, 18, 14, 5.5);
+  var hg = g.createLinearGradient(-9, -12, 9, 2); hg.addColorStop(0, "#5a606b"); hg.addColorStop(0.35, "#23262d"); hg.addColorStop(1, "#060708");
+  g.beginPath(); head(); g.fillStyle = hg; g.fill();
+  g.beginPath(); g.moveTo(-6, -11.2); g.quadraticCurveTo(0, -12.6, 6, -11.2); g.strokeStyle = "rgba(255,255,255,0.35)"; g.lineWidth = 0.7; g.stroke();
+  // アンテナ
+  g.beginPath(); g.moveTo(0, -12); g.lineTo(0, -16); g.strokeStyle = "#30343b"; g.lineWidth = 1; g.stroke();
+  var ag = g.createRadialGradient(0, -17, 0, 0, -17, 3.5);
+  ag.addColorStop(0, "rgba(255,255,255,1)"); ag.addColorStop(0.4, rgba(lite, 0.6 + glow * 0.4)); ag.addColorStop(1, rgba(lite, 0));
+  g.fillStyle = ag; g.beginPath(); g.arc(0, -17, 3.5, 0, Math.PI * 2); g.fill();
+  // 光る顔の画面（時間の色に染まる）
+  var scr = rrPath(-6.6, -9.5, 13.2, 9, 3.2);
+  var sgl = g.createRadialGradient(0, -5, 0.5, 0, -5, 9);
+  sgl.addColorStop(0, rgb(mixc(fc, [255, 255, 255], 0.7 + 0.2 * glow))); sgl.addColorStop(1, rgb(mixc(fc, [20, 30, 50], 0.35 - 0.2 * glow)));
+  g.save(); shadow(3 + glow * 5, 0, 0, rgba(lite, 0.5 + glow * 0.5));
+  g.beginPath(); scr(); g.fillStyle = sgl; g.fill(); g.restore();
+  // にっこり目（^ ^）と口
+  g.strokeStyle = "#0b1a26"; g.lineWidth = 1.3;
+  g.beginPath(); g.arc(-3, -4.2, 1.7, Math.PI * 1.1, Math.PI * 1.9); g.stroke();
+  g.beginPath(); g.arc(3, -4.2, 1.7, Math.PI * 1.1, Math.PI * 1.9); g.stroke();
+  g.beginPath(); g.arc(0, -3.6, 1.6, Math.PI * 0.15, Math.PI * 0.85); g.lineWidth = 0.9; g.stroke();
+  g.fillStyle = "rgba(255,140,170,0.55)"; g.beginPath(); g.arc(-4.6, -2.4, 0.9, 0, 7); g.arc(4.6, -2.4, 0.9, 0, 7); g.fill();
+  g.beginPath(); g.moveTo(-5, -8.6); g.lineTo(-2, -8.6); g.strokeStyle = "rgba(255,255,255,0.55)"; g.lineWidth = 0.6; g.stroke();
+  g.restore();
+}
+// 出てくる台（扉の前にせり出す小さなバルコニー）
+function drawOrbShelf(e, alpha) {
+  if (e <= 0.02) return;
+  var y = lerp(DOOR.y + DOOR.h + 2, 241, e), hw = lerp(14, 40, e), th = lerp(3, 8, e);
+  g.save(); g.globalAlpha = alpha;
+  if (e < 0.3) { g.beginPath(); g.rect(DOOR.x, DOOR.y + 3, DOOR.w, DOOR.h + 6); g.clip(); }
+  // 支え（腕木）
+  var br = function () { g.moveTo(CX - hw * 0.55, y + th); g.lineTo(CX - hw * 0.25, y + th); g.lineTo(CX - hw * 0.4, y + th + 10 * e); g.closePath();
+    g.moveTo(CX + hw * 0.25, y + th); g.lineTo(CX + hw * 0.55, y + th); g.lineTo(CX + hw * 0.4, y + th + 10 * e); g.closePath(); };
+  part(br, "rV", { box: [CX - hw, y, hw * 2, 20], bevel: 0.8, blur: 3, sy: 3 });
+  var top = polyPath([CX - hw, y, CX + hw, y, CX + hw - 2, y + 2.5, CX - hw + 2, y + 2.5]);
+  wood(top, "oH", 0, 0, 0.45); g.beginPath(); top(); g.fillStyle = "rgba(255,225,185,0.25)"; g.fill();
+  var fr = rectPath(CX - hw + 2, y + 2.5, hw * 2 - 4, th);
+  part(fr, "rH", { box: [CX - hw, y, hw * 2, th + 3], bevel: 1.2, blur: 6, sy: 5, sa: 0.6 });
+  // ふちの小さな玉飾り
+  for (var i = -3; i <= 3; i++) {
+    var bx = CX + i * (hw - 6) / 3, by = y + 2.5 + th / 2;
+    g.beginPath(); g.arc(bx, by, 1.2 * e + 0.3, 0, Math.PI * 2); g.fillStyle = "rgba(240,205,140,0.8)"; g.fill();
+  }
+  g.restore();
+}
+function drawOrb(st, t, night, glowPass) {
+  if (st.out <= 0.01) return;
+  var o = st.out, R = 19;
+  var e = smooth(0.2, 1, o);
+  var sc = lerp(0.95, 2.0, e);                       // 外に出ると約2倍（直径約76px）
+  var pivotY = lerp(DOOR.y + DOOR.h - 4, 235, e);   // 土台の位置：扉の前の台の上へ
+  var h = curHour(), P = PAL[h];
+  var tint = P.c, ic = null;
+  if (P.irid) { ic = iridColor(P.irid, t * 0.06); tint = mixc(P.c, ic, P.irid.length > 4 ? 0.35 : 0.25); }
+  var fc = P.irid ? iridColor(P.irid, t * 0.06 + 0.33) : P.c;
+  if (!glowPass) drawOrbShelf(e, clamp(o * 2.2, 0, 1));
+  g.save();
+  if (e < 0.25) { g.beginPath(); g.rect(DOOR.x, DOOR.y + 3, DOOR.w, DOOR.h); g.clip(); }
+  g.globalAlpha = clamp(o * 2.2, 0, 1);
+  var tilt = st.bob * 0.14 * Math.sin(t * 9);
+  g.translate(CX, pivotY); g.scale(sc, sc); g.rotate(tilt); g.translate(0, -R - 3 - st.bob * 2.2);
+  var glow = clamp(0.25 + st.bob * 0.75 + night * 0.35, 0, 1);
+  var wave = st.bob > 0.01 ? Math.sin(t * 16) : Math.sin(t * 2.2) * 0.25;
+  var lw = 1 / Math.sqrt(sc);                      // 拡大しても線が太くなりすぎないように
+  if (glowPass) {
+    // 夜の照明の上から：玉の中のbotが光って見えるように描き直す
+    g.globalAlpha *= night;
+    g.save(); g.globalCompositeOperation = "lighter";
+    var lg2 = g.createRadialGradient(0, -2, 2, 0, 0, R * 1.9);
+    lg2.addColorStop(0, rgba(tint, 0.16 + 0.2 * st.bob)); lg2.addColorStop(0.55, rgba(tint, 0.07)); lg2.addColorStop(1, rgba(tint, 0));
+    g.fillStyle = lg2; g.fillRect(-R * 3, -R * 3, R * 6, R * 6); g.restore();
+    g.save(); g.beginPath(); g.arc(0, 0, R - 1.2, 0, Math.PI * 2); g.clip();
+    g.globalAlpha *= 0.8; g.scale(1.2, 1.2); drawGrokBot(1, st.bob, wave, fc); g.restore();
+    g.beginPath(); g.arc(0, 0, R - 0.4, 0, Math.PI * 2); g.strokeStyle = rgba(mixc(tint, [255, 255, 255], 0.4), 0.5); g.lineWidth = 0.9 * lw; g.stroke();
+    g.beginPath(); g.arc(0, 0, R - 0.9, Math.PI * 0.95, Math.PI * 1.75); g.strokeStyle = "rgba(235,245,255,0.7)"; g.lineWidth = 1.1 * lw; g.stroke();
+    g.save(); g.translate(-R * 0.42, -R * 0.5); g.rotate(-0.7); g.scale(1, 0.5);
+    var sp2 = g.createRadialGradient(0, 0, 0, 0, 0, R * 0.42); sp2.addColorStop(0, "rgba(255,255,255,0.8)"); sp2.addColorStop(1, "rgba(255,255,255,0)");
+    g.beginPath(); g.arc(0, 0, R * 0.42, 0, Math.PI * 2); g.fillStyle = sp2; g.fill(); g.restore();
+    sparkle4(R * 0.75, -R * 0.78, 1.1, 0.5 + 0.5 * Math.sin(t * 5.3));
+    sparkle4(-R * 0.95, R * 0.25, 0.9, 0.5 + 0.5 * Math.sin(t * 4.1 + 2));
+    g.restore();
+    return;
+  }
+  // 光のにじみ（夜・鳴いている時）
+  if (night > 0.01 || st.bob > 0.01) {
+    g.save(); g.globalCompositeOperation = "lighter";
+    var ng = g.createRadialGradient(0, 0, R * 0.4, 0, 0, R * 2.2);
+    ng.addColorStop(0, rgba(tint, 0.26 * night + 0.12 * st.bob)); ng.addColorStop(1, rgba(tint, 0));
+    g.fillStyle = ng; g.fillRect(-R * 2.5, -R * 2.5, R * 5, R * 5); g.restore();
+  }
+  // 玉が落とす影
+  g.save(); g.globalAlpha *= 0.35;
+  var shg = g.createRadialGradient(4, R + 2, 1, 4, R + 2, R * 0.9);
+  shg.addColorStop(0, "rgba(20,8,0,0.8)"); shg.addColorStop(1, "rgba(20,8,0,0)");
+  g.fillStyle = shg; g.fillRect(-R, R - 6, R * 2.2, 14); g.restore();
+  // 土台（木＋真鍮の首輪）
+  g.save(); shadow(4, 2, 3, "rgba(10,3,0,0.55)");
+  var wb = function () { g.moveTo(-10, R + 1); g.lineTo(10, R + 1); g.lineTo(12, R + 6); g.lineTo(-12, R + 6); g.closePath(); };
+  g.beginPath(); wb(); g.fillStyle = "#5a2a12"; g.fill(); g.restore();
+  wood(wb, "rH", 0, 0, 0.3); bevel(wb, 0.8, 0.4, 0.5);
+  var cg = g.createLinearGradient(-9, 0, 9, 0);
+  cg.addColorStop(0, "#6a4a10"); cg.addColorStop(0.35, "#f6dc90"); cg.addColorStop(0.6, "#c99a3a"); cg.addColorStop(1, "#5a3a0a");
+  g.beginPath(); g.ellipse ? g.ellipse(0, R - 0.5, 9.5, 2.6, 0, 0, Math.PI * 2) : g.rect(-9.5, R - 3, 19, 5);
+  g.fillStyle = cg; g.fill(); g.strokeStyle = "rgba(50,30,5,0.7)"; g.lineWidth = 0.5 * lw; g.stroke();
+  // ガラスの奥側（縁が濃く中が透ける：フレネル）
+  var orb = circPath(0, 0, R);
+  var fg = g.createRadialGradient(-3, -4, R * 0.2, 0, 0, R);
+  fg.addColorStop(0, rgba(mixc(tint, [255, 255, 255], 0.6), 0.05));
+  fg.addColorStop(0.65, rgba(tint, 0.08));
+  fg.addColorStop(0.9, rgba(mixc(tint, [40, 50, 70], 0.15), 0.32));
+  fg.addColorStop(1, rgba(mixc(tint, [20, 30, 45], 0.45), 0.6));
+  g.beginPath(); orb(); g.fillStyle = fg; g.fill();
+  g.save(); g.beginPath(); g.arc(0, 0, R - 0.8, 0, Math.PI * 2); g.clip();
+  // 中のやわらかな光（顔の画面の照り返し）
+  var il = g.createRadialGradient(0, -3, 1, 0, 0, R);
+  il.addColorStop(0, rgba(mixc(fc, [255, 255, 255], 0.4), 0.07 + glow * 0.12)); il.addColorStop(1, rgba(fc, 0.0));
+  g.fillStyle = il; g.fillRect(-R, -R, R * 2, R * 2);
+  g.save(); g.scale(1.2, 1.2); drawGrokBot(glow, st.bob, wave, fc); g.restore();
+  // ガラスの色味（屈折）
+  g.fillStyle = rgba(tint, 0.09); g.fillRect(-R, -R, R * 2, R * 2);
+  // 虹色の干渉の帯（ゆっくり色が流れる）
+  if (P.irid) {
+    var ang = t * 0.12, ca = Math.cos(ang) * R, sa = Math.sin(ang) * R;
+    var ig = g.createLinearGradient(-ca, -sa, ca, sa);
+    var cyc = P.cyc || 2, ist = P.is || 0.16;
+    for (var k = 0; k <= 12; k++) ig.addColorStop(k / 12, rgba(iridColor(P.irid, k / 12 * cyc + t * 0.05), ist));
+    g.fillStyle = ig; g.fillRect(-R, -R, R * 2, R * 2);
+    if (ist > 0.25) {   // 自然の虹色は帯を交差させて色数を増やす
+      var ig2 = g.createLinearGradient(sa, -ca, -sa, ca);
+      for (var k2 = 0; k2 <= 12; k2++) ig2.addColorStop(k2 / 12, rgba(iridColor(P.irid, k2 / 12 * 2 + 0.5 - t * 0.04), 0.14));
+      g.fillStyle = ig2; g.fillRect(-R, -R, R * 2, R * 2);
+    }
+    // 縁に沿った薄膜の輝き
+    var rg2 = g.createRadialGradient(0, 0, R * 0.55, 0, 0, R);
+    rg2.addColorStop(0, "rgba(255,255,255,0)"); rg2.addColorStop(0.72, rgba(iridColor(P.irid, t * 0.08 + 0.5), 0.2)); rg2.addColorStop(1, rgba(iridColor(P.irid, t * 0.08), 0.55));
+    g.fillStyle = rg2; g.fillRect(-R, -R, R * 2, R * 2);
+  }
+  // 下側の集光
+  var cs = g.createRadialGradient(2, R * 0.75, 1, 2, R * 0.7, R * 0.7);
+  cs.addColorStop(0, rgba(mixc(tint, [255, 250, 230], 0.6), 0.5)); cs.addColorStop(1, rgba(tint, 0));
+  g.fillStyle = cs; g.fillRect(-R, 0, R * 2, R);
+  // 映り込み（窓の形）
+  g.beginPath(); g.moveTo(R * 0.35, -R * 0.75); g.quadraticCurveTo(R * 0.85, -R * 0.4, R * 0.82, R * 0.1);
+  g.lineTo(R * 0.62, R * 0.08); g.quadraticCurveTo(R * 0.64, -R * 0.35, R * 0.22, -R * 0.62); g.closePath();
+  g.fillStyle = "rgba(255,255,255,0.15)"; g.fill();
+  g.restore();
+  // 縁のハイライトと輪郭
+  g.beginPath(); orb(); g.strokeStyle = rgba(mixc(tint, [30, 40, 55], 0.5), 0.5); g.lineWidth = 0.8 * lw; g.stroke();
+  if (P.irid) {
+    var rs = g.createLinearGradient(-R, -R, R, R);
+    for (var q = 0; q <= 4; q++) rs.addColorStop(q / 4, rgba(iridColor(P.irid, q / 4 + t * 0.07), 0.85));
+    g.beginPath(); g.arc(0, 0, R - 0.7, 0, Math.PI * 2); g.strokeStyle = rs; g.lineWidth = 1.5 * lw; g.stroke();
+  }
+  g.beginPath(); g.arc(0, 0, R - 0.9, Math.PI * 0.95, Math.PI * 1.75); g.strokeStyle = "rgba(255,255,255,0.8)"; g.lineWidth = 1.1 * lw; g.stroke();
+  g.beginPath(); g.arc(0, 0, R - 1, Math.PI * 0.1, Math.PI * 0.55); g.strokeStyle = "rgba(255,240,210,0.45)"; g.lineWidth = 0.9 * lw; g.stroke();
+  // 鏡面のきらめき
+  g.save(); g.translate(-R * 0.42, -R * 0.5); g.rotate(-0.7);
+  var sp = g.createRadialGradient(0, 0, 0, 0, 0, R * 0.42);
+  sp.addColorStop(0, "rgba(255,255,255,0.95)"); sp.addColorStop(0.5, "rgba(255,255,255,0.35)"); sp.addColorStop(1, "rgba(255,255,255,0)");
+  g.scale(1, 0.5); g.beginPath(); g.arc(0, 0, R * 0.42, 0, Math.PI * 2); g.fillStyle = sp; g.fill();
+  g.restore();
+  g.beginPath(); g.arc(-R * 0.5, -R * 0.56, 1.0, 0, Math.PI * 2); g.fillStyle = "#ffffff"; g.fill();
+  g.beginPath(); g.arc(R * 0.52, R * 0.5, 0.7, 0, Math.PI * 2); g.fillStyle = "rgba(255,255,255,0.7)"; g.fill();
+  // 小さなきらきら
+  var tw = 0.35 + st.bob * 0.65;
+  sparkle4(R * 0.75, -R * 0.78, 1.1, tw * (0.5 + 0.5 * Math.sin(t * 5.3)));
+  sparkle4(-R * 0.95, R * 0.25, 0.85, tw * (0.5 + 0.5 * Math.sin(t * 4.1 + 2)));
+  sparkle4(R * 1.05, R * 0.35, 0.75, tw * (0.5 + 0.5 * Math.sin(t * 6.7 + 4)));
+  sparkle4(-R * 0.3, -R * 1.12, 0.7, st.bob * (0.5 + 0.5 * Math.sin(t * 7.9 + 1)));
+  g.restore();
+}
+
+// ===== 針 =====
+function handPath(kind) {
+  if (kind === "h") {
+    g.moveTo(3.6, 10); g.arc(0, 10, 3.6, 0, Math.PI * 2);
+    g.moveTo(-1.9, 8); g.lineTo(-1.9, -18); g.lineTo(1.9, -18); g.lineTo(1.9, 8); g.closePath();
+    g.moveTo(0, -14); g.bezierCurveTo(-11, -16, -10, -30, 0, -38); g.bezierCurveTo(10, -30, 11, -16, 0, -14); g.closePath();
+    g.moveTo(-1.6, -35); g.lineTo(0, -45); g.lineTo(1.6, -35); g.closePath();
+  } else {
+    g.moveTo(3.2, 13); g.arc(0, 13, 3.2, 0, Math.PI * 2);
+    g.moveTo(-1.4, 12); g.lineTo(-1.4, -30); g.lineTo(1.4, -30); g.lineTo(1.4, 12); g.closePath();
+    g.moveTo(6.6, -36); g.arc(0, -36, 6.6, 0, Math.PI * 2);
+    g.moveTo(-1.4, -42); g.lineTo(-1.1, -52); g.lineTo(1.1, -52); g.lineTo(1.4, -42); g.closePath();
+    g.moveTo(0, -47); g.lineTo(-4, -53); g.lineTo(0, -59); g.lineTo(4, -53); g.closePath();
+    g.moveTo(-1.2, -58); g.lineTo(0, -66); g.lineTo(1.2, -58); g.closePath();
+  }
+}
+function drawHand(angle, kind) {
+  g.save(); g.translate(DIAL.x, DIAL.y); g.rotate(angle);
+  shadow(3, 2.2, 3.5, "rgba(10,3,0,0.6)");
+  g.beginPath(); handPath(kind); g.fillStyle = "#c9a35a"; g.fill();
+  noShadow();
+  var hg = g.createLinearGradient(-6, 0, 6, 0);
+  hg.addColorStop(0, "#fff6dc"); hg.addColorStop(0.45, "#eccf8e"); hg.addColorStop(1, "#9d7432");
+  g.beginPath(); handPath(kind); g.fillStyle = hg; g.fill();
+  g.strokeStyle = "rgba(80,50,15,0.85)"; g.lineWidth = 0.6; g.stroke();
+  // 透かし
+  g.fillStyle = "#3a140a";
+  if (kind === "h") { g.beginPath(); heartPath(0, -25, 3.6)(); g.fill(); }
+  else { g.beginPath(); g.arc(0, -36, 3.4, 0, Math.PI * 2); g.fill(); g.beginPath(); g.moveTo(0, -50); g.lineTo(-1.6, -53); g.lineTo(0, -56); g.lineTo(1.6, -53); g.closePath(); g.fill(); }
+  g.restore();
+}
+function drawCap() {
+  var x = DIAL.x, y = DIAL.y;
+  g.save(); shadow(3, 1.5, 2.5, "rgba(0,0,0,0.6)");
+  var cg = g.createRadialGradient(x - 1.8, y - 2, 0.4, x, y, 6);
+  cg.addColorStop(0, "#fff4c4"); cg.addColorStop(0.45, "#d8a940"); cg.addColorStop(1, "#6c4a0e");
+  g.beginPath(); g.arc(x, y, 5.6, 0, Math.PI * 2); g.fillStyle = cg; g.fill(); g.restore();
+  g.beginPath(); g.arc(x, y, 1.6, 0, Math.PI * 2); g.fillStyle = "#5a3c0c"; g.fill();
+}
+
+// ===== 水 =====
+function drawWater(t) {
+  if (!g.setLineDash) return;
+  g.save(); g.lineCap = "round";
+  g.beginPath(); g.moveTo(169, 400); g.quadraticCurveTo(176, 401, 179, 409);
+  g.strokeStyle = "rgba(140,200,235,0.75)"; g.lineWidth = 2.6; g.stroke();
+  g.setLineDash([3, 5]); g.lineDashOffset = -t * 40;
+  g.strokeStyle = "rgba(255,255,255,0.9)"; g.lineWidth = 1.2; g.stroke();
+  // 右側からこぼれる水
+  g.beginPath(); g.moveTo(199, 438); g.quadraticCurveTo(204, 452, 203, 466);
+  g.strokeStyle = "rgba(170,215,240,0.55)"; g.lineWidth = 1.4; g.lineDashOffset = -t * 55; g.stroke();
+  g.setLineDash([]);
+  g.restore();
+}
+
+// ===== 夜の照明 =====
+function drawNight(lv) {
+  if (lv <= 0.01) return;
+  g.save();
+  g.fillStyle = "rgba(12,12,30," + (0.66 * lv) + ")"; g.fillRect(0, -OY, W, H);
+  g.globalCompositeOperation = "lighter";
+  var lg = g.createRadialGradient(70, 120, 10, 160, 300, 620);
+  lg.addColorStop(0, "rgba(255,160,70," + (0.32 * lv) + ")"); lg.addColorStop(0.45, "rgba(200,110,40," + (0.12 * lv) + ")"); lg.addColorStop(1, "rgba(0,0,0,0)");
+  g.fillStyle = lg; g.fillRect(0, -OY, W, H);
+  g.globalCompositeOperation = "source-over";
+  // 窓に灯り
+  var wins = [[126, 284], [360, 284]];
+  for (var i = 0; i < 2; i++) {
+    var wx = wins[i][0], wy = wins[i][1];
+    var wg = g.createRadialGradient(wx + 17, wy + 26, 2, wx + 17, wy + 21, 30);
+    wg.addColorStop(0, "rgba(255,226,140," + (0.95 * lv) + ")"); wg.addColorStop(1, "rgba(240,140,40," + (0.8 * lv) + ")");
+    g.fillStyle = wg;
+    g.fillRect(wx, wy, 15.4, 19.4); g.fillRect(wx + 18.6, wy, 15.4, 19.4); g.fillRect(wx, wy + 22.6, 15.4, 19.4); g.fillRect(wx + 18.6, wy + 22.6, 15.4, 19.4);
+    g.globalCompositeOperation = "lighter";
+    var gl = g.createRadialGradient(wx + 17, wy + 21, 4, wx + 17, wy + 21, 58);
+    gl.addColorStop(0, "rgba(255,180,80," + (0.35 * lv) + ")"); gl.addColorStop(1, "rgba(255,150,50,0)");
+    g.fillStyle = gl; g.fillRect(wx - 50, wy - 40, 134, 130);
+    g.globalCompositeOperation = "source-over";
+  }
+  // 鳩の扉の中もほんのり
+  g.globalCompositeOperation = "lighter";
+  var dg = g.createRadialGradient(CX, DOOR.y + 30, 2, CX, DOOR.y + 30, 48);
+  dg.addColorStop(0, "rgba(255,170,80," + (0.22 * lv) + ")"); dg.addColorStop(1, "rgba(255,150,50,0)");
+  g.fillStyle = dg; g.fillRect(CX - 50, DOOR.y - 20, 100, 100);
+  g.restore();
+}
+
+// ===== 毎フレーム =====
+function render(now) {
+  now = perfNow();
+  var dt = Math.min(0.1, (now - lastFrame) / 1000); lastFrame = now;
+  var t = (now - startT) / 1000;
+  nightLevel += ((nightOn ? 1 : 0) - nightLevel) * Math.min(1, dt * 4);
+  var d = nowTime();
+
+  // 毎正時・30分に自動で鳴く
+  var key = d.getHours() + ":" + (d.getMinutes() < 30 ? 0 : 30);
+  if (lastStrikeKey === null) lastStrikeKey = key;
+  if (key !== lastStrikeKey && (d.getMinutes() === 0 || d.getMinutes() === 30)) {
+    lastStrikeKey = key;
+    triggerCuckoo(d.getMinutes() === 0 ? (d.getHours() % 12 || 12) : 1);
+  }
+  var st = cuckooState(now);
+
+  // 振り子（単振動）
+  var w = Math.PI * 2 / PEND_PERIOD, theta = PEND_AMP * Math.sin(w * t);
+  var beat = Math.floor((w * t - Math.PI / 2) / Math.PI);
+  if (lastBeat !== null && beat !== lastBeat && tickOn && audioCtx) { tickSound(beatHi); beatHi = !beatHi; }
+  lastBeat = beat;
+
+  // 水車
+  var target = (audioCtx && audioCtx.currentTime < tuneUntil) || musicOn ? 2.2 : 0.55;
+  wheelSpeed += (target - wheelSpeed) * Math.min(1, dt * 2);
+  wheelAngle += wheelSpeed * dt;
+
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(bgCanvas, 0, 0);
+  g = ctx;
+  ctx.setTransform(S, 0, 0, S, 0, OY * S);
+
+  // おもり（30時間で約110px下がる）
+  var secs = Date.now() / 1000;
+  var f1 = (secs % 108000) / 108000, f2 = ((secs + 41000) % 108000) / 108000;
+  var wy1 = 590 + f1 * 110, wy2 = clamp(590 + f2 * 110 + strikeDrop, 590, 720);
+  var e1 = drawChain(WEIGHT_X[0], 500, wy1, 0);
+  drawSpriteShadowed(SPR.weight, WEIGHT_X[0] - 20, e1 - 3, 8, 7, 10, 0.32);
+  var e2 = drawChain(WEIGHT_X[1], 500, wy2, 0);
+  drawSpriteShadowed(SPR.weight, WEIGHT_X[1] - 20, e2 - 3, 8, 7, 10, 0.32);
+  // ゆるんだ3本目の鎖と輪
+  var fe = drawChain(FREE_X, 500, 700 - f1 * 90, Math.sin(t * 0.9) * 1.2);
+  g.beginPath(); g.arc(FREE_X + Math.sin(t * 0.9) * 1.2, fe + 6, 6, 0, Math.PI * 2); g.strokeStyle = "#1a1714"; g.lineWidth = 2; g.stroke();
+  g.beginPath(); g.arc(FREE_X + Math.sin(t * 0.9) * 1.2 - 0.6, fe + 5.4, 5.5, Math.PI * 0.9, Math.PI * 1.6); g.strokeStyle = "rgba(255,255,255,0.35)"; g.lineWidth = 0.7; g.stroke();
+
+  // 振り子
+  g.save(); g.translate(PIVOT.x, PIVOT.y); g.rotate(theta);
+  drawSpriteShadowed(SPR.pend, -40, 0, 9, 8, 11, 0.35);
+  g.restore();
+
+  // 本体
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(houseCanvas, 0, 0);
+  ctx.setTransform(S, 0, 0, S, 0, OY * S);
+
+  // 水車と水
+  g.save(); g.translate(WHEEL.x, WHEEL.y);
+  shadow(4, 2, 3, "rgba(15,5,0,0.55)");
+  g.rotate(wheelAngle); g.drawImage(SPR.wheel.c, -36, -36, 72, 72);
+  g.restore();
+  drawWater(t);
+
+  // 扉と鳥
+  if (st.out > 0.01 && st.door > 0.5) { drawShutters(st.door); drawOrb(st, t, nightLevel); }
+  else { drawOrb(st, t, nightLevel); drawShutters(st.door); }
+
+  // 針（なめらかに動く）
+  var hr = d.getHours() % 12, mn = d.getMinutes(), sc = d.getSeconds() + d.getMilliseconds() / 1000;
+  drawHand((hr + mn / 60 + sc / 3600) / 12 * Math.PI * 2, "h");
+  drawHand((mn + sc / 60) / 60 * Math.PI * 2, "m");
+  drawCap();
+
+  drawNight(nightLevel);
+  if (nightLevel > 0.01) drawOrb(st, t, nightLevel, true);
+
+  statusTimer -= dt;
+  if (statusTimer <= 0) { statusTimer = 0.25; updateStatus(d, st); }
+  raf(render);
+}
+function pad(n) { return (n < 10 ? "0" : "") + n; }
+function updateStatus(d, st) {
+  var s = "🕰 " + pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  if (cuc) s += " ｜ 🐦 カッコー！ " + (st.call >= 0 ? (st.call + 1) + "/" + cuc.n : "");
+  else {
+    var nm = d.getMinutes() < 30 ? pad(d.getHours()) + ":30" : pad((d.getHours() + 1) % 24) + ":00";
+    s += " ｜ 次のカッコー " + nm;
+  }
+  var hh = curHour();
+  s += " ｜ 🔮 " + hourLabel(hh) + ": " + PAL[hh].n + " ｜ ♪ " + SONGS[hh].t;
+  if (previewHour !== null) s += "（プレビュー）";
+  s += " ｜ チクタク " + (tickOn ? "ON" : "OFF");
+  if (musicOn) s += " ｜ ♪ 演奏中";
+  if (nightOn) s += " ｜ 🌙 夜";
+  if (!audioCtx) s += " ｜ 画面をタップすると音が出ます";
+  statusEl.textContent = s;
+}
+
+// ===== 音（Web Audio） =====
+var audioCtx = null, master = null, noiseBuf = null, musicOn = false, schedTimer = null, stepIdx = 0, nextTime = 0;
+var BEAT = 0.34;
+var MELODY = [
+  [523.25, 1], [659.25, 1], [783.99, 1], [1046.5, 1],
+  [987.77, 1], [783.99, 1], [659.25, 2],
+  [587.33, 1], [698.46, 1], [880.00, 1], [783.99, 1],
+  [659.25, 2], [523.25, 2]
+];
+function setupAudio() {
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  audioCtx = new AC();
+  master = audioCtx.createGain(); master.gain.value = 0.55;
+  // 木箱の響き（短いディレイ）
+  var delay = audioCtx.createDelay(1.0); delay.delayTime.value = 0.13;
+  var fb = audioCtx.createGain(); fb.gain.value = 0.25;
+  var wet = audioCtx.createGain(); wet.gain.value = 0.22;
+  master.connect(audioCtx.destination);
+  master.connect(delay); delay.connect(fb); fb.connect(delay); delay.connect(wet); wet.connect(audioCtx.destination);
+  // ノイズ（息・チクタク用）
+  noiseBuf = audioCtx.createBuffer(1, audioCtx.sampleRate * 1, audioCtx.sampleRate);
+  var ch = noiseBuf.getChannelData(0);
+  for (var i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+}
+function ensureAudio() {
+  if (!audioCtx) setupAudio();
+  if (!audioCtx) return;
+  if (audioCtx.state === "suspended" && audioCtx.resume) audioCtx.resume();
+  // iOSの解錠用に無音を一瞬鳴らす
+  var b = audioCtx.createBufferSource(); b.buffer = audioCtx.createBuffer(1, 1, 22050); b.connect(audioCtx.destination);
+  if (b.start) b.start(0); else b.noteOn(0);
+}
+function noiseSrc(t, dur) {
+  var s = audioCtx.createBufferSource(); s.buffer = noiseBuf;
+  s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.05);
+  return s;
+}
+// ふいごで鳴らす木のパイプの音（フルートのような息まじりの音）
+function pipeNote(freq, t, dur, vol) {
+  var out = audioCtx.createGain(); out.gain.value = vol;
+  var lp = audioCtx.createBiquadFilter(); lp.type = "lowpass"; lp.frequency.value = 3800;
+  out.connect(lp); lp.connect(master);
+  var env = audioCtx.createGain();
+  env.gain.setValueAtTime(0.0001, t);
+  env.gain.linearRampToValueAtTime(0.9, t + 0.035);
+  env.gain.linearRampToValueAtTime(0.7, t + dur * 0.6);
+  env.gain.linearRampToValueAtTime(0.0001, t + dur);
+  env.connect(out);
+  var parts = [[1, "sine", 0.5], [2, "triangle", 0.07], [3, "sine", 0.035]];
+  for (var i = 0; i < parts.length; i++) {
+    var o = audioCtx.createOscillator(), og = audioCtx.createGain();
+    o.type = parts[i][1];
+    o.frequency.setValueAtTime(freq * parts[i][0] * 0.965, t);
+    o.frequency.exponentialRampToValueAtTime(freq * parts[i][0], t + 0.05);
+    og.gain.value = parts[i][2];
+    o.connect(og); og.connect(env);
+    o.start(t); o.stop(t + dur + 0.05);
+  }
+  // 息の音（パイプの共鳴で色づいたノイズ）
+  var n1 = noiseSrc(t, dur), bp = audioCtx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = freq; bp.Q.value = 7;
+  var ng = audioCtx.createGain(); ng.gain.value = 0.55;
+  n1.connect(bp); bp.connect(ng); ng.connect(env);
+  var n2 = noiseSrc(t, dur), hp = audioCtx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 2500;
+  var ng2 = audioCtx.createGain();
+  ng2.gain.setValueAtTime(0.0001, t); ng2.gain.linearRampToValueAtTime(0.05, t + 0.02); ng2.gain.exponentialRampToValueAtTime(0.004, t + dur);
+  n2.connect(hp); hp.connect(ng2); ng2.connect(out);
+}
+function scheduleCuckooAudio(n) {
+  var base = audioCtx.currentTime + 0.02;
+  for (var k = 0; k < n; k++) {
+    var tk = base + 1.1 + k * 1.05;
+    pipeNote(783.99, tk, 0.26, 0.8);   // カッ (G5)
+    pipeNote(659.25, tk + 0.3, 0.42, 0.8); // コー (E5)
+    glassTing(tk + 0.02, k % 2 ? 2637 : 3136);
+    // ふいごの「ふっ」という音
+    var bn = noiseSrc(tk - 0.05, 0.08), bl = audioCtx.createBiquadFilter(); bl.type = "lowpass"; bl.frequency.value = 500;
+    var bg = audioCtx.createGain(); bg.gain.setValueAtTime(0.0001, tk - 0.05); bg.gain.linearRampToValueAtTime(0.12, tk - 0.02); bg.gain.exponentialRampToValueAtTime(0.0001, tk + 0.05);
+    bn.connect(bl); bl.connect(bg); bg.connect(master);
+  }
+  // 続けてオルゴールの短い曲
+  if (!musicOn) playTuneOnce(base + 1.1 + n * 1.05 + 0.6);
+}
+function tickSound(hi) {
+  var t = audioCtx.currentTime + 0.005;
+  var s = noiseSrc(t, 0.04), bp = audioCtx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = hi ? 3200 : 2300; bp.Q.value = 2.5;
+  var gg = audioCtx.createGain(); gg.gain.setValueAtTime(0.0001, t); gg.gain.linearRampToValueAtTime(0.35, t + 0.002); gg.gain.exponentialRampToValueAtTime(0.0001, t + 0.03);
+  s.connect(bp); bp.connect(gg); gg.connect(master);
+  var o = audioCtx.createOscillator(), og = audioCtx.createGain();
+  o.type = "sine"; o.frequency.value = hi ? 1150 : 900;
+  og.gain.setValueAtTime(0.0001, t); og.gain.linearRampToValueAtTime(0.06, t + 0.002); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.045);
+  o.connect(og); og.connect(master); o.start(t); o.stop(t + 0.06);
+}
+// ガラス玉の「チン」
+function glassTing(t, f) {
+  var parts = [[1, 0.05, 1.2], [2.76, 0.02, 0.5], [5.4, 0.01, 0.25]];
+  for (var i = 0; i < parts.length; i++) {
+    var o = audioCtx.createOscillator(), gn = audioCtx.createGain();
+    o.type = "sine"; o.frequency.value = f * parts[i][0];
+    gn.gain.setValueAtTime(0.0001, t); gn.gain.linearRampToValueAtTime(parts[i][1], t + 0.003); gn.gain.exponentialRampToValueAtTime(0.0001, t + parts[i][2]);
+    o.connect(gn); gn.connect(master); o.start(t); o.stop(t + parts[i][2] + 0.05);
+  }
+}
+// オルゴールの櫛歯（元のコードを流用）
+function tine(freq, t, vol) {
+  var partials = [[1, 1, 1.8], [2.0, 0.18, 0.9], [4.2, 0.08, 0.35], [6.8, 0.03, 0.15]];
+  for (var i = 0; i < partials.length; i++) {
+    var o = audioCtx.createOscillator(), gn = audioCtx.createGain();
+    o.type = "sine"; o.frequency.setValueAtTime(freq * partials[i][0], t);
+    var v = 0.2 * vol * partials[i][1];
+    gn.gain.setValueAtTime(0.0001, t);
+    gn.gain.linearRampToValueAtTime(v, t + 0.004);
+    gn.gain.exponentialRampToValueAtTime(0.0001, t + partials[i][2]);
+    o.connect(gn); gn.connect(master);
+    o.start(t); o.stop(t + partials[i][2] + 0.05);
+  }
+}
+function playTuneOnce(t0) {
+  var song = SONGS[curHour()], ns = song.notes, t = t0;
+  for (var i = 0; i < ns.length; i++) {
+    if (ns[i][0]) { tine(ns[i][0], t, 1); if (i === 0) tine(ns[i][0] / 2, t, 0.5); }
+    t += ns[i][1] * song.b;
+  }
+  tuneUntil = t + 0.8;
+}
+var loopSong = -1;
+function scheduler() {
+  var h = curHour();
+  if (h !== loopSong) { loopSong = h; stepIdx = 0; }
+  var song = SONGS[h], ns = song.notes;
+  while (nextTime < audioCtx.currentTime + 0.25) {
+    var k = stepIdx % ns.length, n = ns[k];
+    if (n[0]) { tine(n[0], nextTime, 1); if (k === 0) tine(n[0] / 2, nextTime, 0.5); }
+    nextTime += n[1] * song.b * (1 + (Math.random() - 0.5) * 0.03) + (k === ns.length - 1 ? song.b * 2 : 0);
+    stepIdx++;
+  }
+}
+function toggleMusic() {
+  if (musicOn) { musicOn = false; clearInterval(schedTimer); refreshButtons(); return; }
+  ensureAudio(); if (!audioCtx) return;
+  musicOn = true; loopSong = -1;
+  nextTime = audioCtx.currentTime + 0.05;
+  schedTimer = setInterval(scheduler, 60);
+  scheduler();
+  refreshButtons();
+}
+
+// ===== ボタン =====
+var btnTick = document.getElementById("tickBtn"), btnMusic = document.getElementById("musicBtn"), btnNight = document.getElementById("nightBtn");
+function refreshButtons() {
+  btnTick.textContent = "⏱ チクタク音 " + (tickOn ? "ON" : "OFF");
+  btnTick.className = tickOn ? "on" : "";
+  btnMusic.textContent = musicOn ? "♪ オルゴール 停止" : "♪ オルゴール 再生";
+  btnMusic.className = musicOn ? "on" : "";
+  btnNight.textContent = nightOn ? "☀️ 昼の明るさ" : "🌙 夜の照明";
+  btnNight.className = nightOn ? "on" : "";
+}
+document.getElementById("cuckooBtn").addEventListener("click", function () {
+  ensureAudio();
+  triggerCuckoo(curHour() % 12 || 12, true);
+});
+btnTick.addEventListener("click", function () { ensureAudio(); tickOn = !tickOn; refreshButtons(); });
+btnMusic.addEventListener("click", toggleMusic);
+btnNight.addEventListener("click", function () { nightOn = !nightOn; refreshButtons(); });
+canvas.addEventListener("click", function () { ensureAudio(); });
+document.addEventListener("touchend", function () { ensureAudio(); }, false);
+
+// 時刻プレビュー
+var hourSel = document.getElementById("hourSel");
+(function () {
+  var o = document.createElement("option"); o.value = ""; o.textContent = "現在の時刻"; hourSel.appendChild(o);
+  for (var h = 0; h < 24; h++) { var op = document.createElement("option"); op.value = h; op.textContent = hourLabel(h) + " " + PAL[h].n.replace(/（.*）/, "") + " ♪" + SONGS[h].t.replace(/（.*）/, ""); hourSel.appendChild(op); }
+  if (previewHour !== null) hourSel.value = previewHour;
+})();
+hourSel.addEventListener("change", function () {
+  previewHour = hourSel.value === "" ? null : parseInt(hourSel.value, 10);
+  ensureAudio();
+  if (musicOn) { loopSong = -1; }
+  else if (previewHour !== null && !cuc) triggerCuckoo(1, true);   // 1回鳴いて、その時間の色と曲を見せる
+});
+
+// ===== 画面サイズ =====
+function buildStatic() {
+  bgCanvas.width = houseCanvas.width = canvas.width;
+  bgCanvas.height = houseCanvas.height = canvas.height;
+  g = bgCanvas.getContext("2d"); g.setTransform(S, 0, 0, S, 0, 0); drawWall();
+  g = houseCanvas.getContext("2d"); g.setTransform(S, 0, 0, S, 0, OY * S); drawHouse();
+  g = ctx;
+  buildSprites();
+}
+var resizeTimer = null, lastKey = "";
+function layout() {
+  var vw = document.documentElement.clientWidth || window.innerWidth, vh = window.innerHeight;
+  var row = vw > vh && vw >= 700;
+  stageEl.className = row ? "stage row" : "stage";
+  var aw = row ? vw - 280 : vw * 0.96, ah = row ? vh - 20 : vh - 130;
+  var sc = Math.min(aw / W, ah / H);
+  if (!row && sc < (vw * 0.96 / W) * 0.8) sc = vw * 0.96 / W * 0.8;   // 縦長スマホでも小さくなりすぎない
+  sc = clamp(sc, 0.35, 1.25);
+  dpr = Math.min(2, window.devicePixelRatio || 1);
+  cssScale = sc; S = sc * dpr;
+  var key = Math.round(W * S) + "x" + Math.round(H * S);
+  canvas.style.width = Math.round(W * sc) + "px";
+  canvas.style.height = Math.round(H * sc) + "px";
+  if (key !== lastKey) {
+    lastKey = key;
+    canvas.width = Math.round(W * S); canvas.height = Math.round(H * S);
+    S = canvas.width / W;
+    buildStatic();
+  }
+}
+window.addEventListener("resize", function () { clearTimeout(resizeTimer); resizeTimer = setTimeout(layout, 150); });
+
+// ===== 開始 =====
+buildTextures();
+layout();
+refreshButtons();
+if (hash.indexOf("cuckoo") >= 0) setTimeout(function () { triggerCuckoo(curHour() % 12 || 12, true); }, 200);
+raf(render);
+</script>
+</body>
+</html>
